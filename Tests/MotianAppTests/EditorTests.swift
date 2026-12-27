@@ -307,4 +307,71 @@ import Testing
             #expect(e.message != nil && e.project == before)
         }
     }
+
+    @Test func cutsVideoToTheSong() async throws {
+        // Un golpe cada medio segundo.
+        let url = dir.appendingPathComponent("ritmo.wav"), rate = 44_100.0
+        let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate * 8))!
+        buffer.frameLength = buffer.frameCapacity
+        for i in 0..<Int(buffer.frameLength) {
+            let t = (Double(i) / rate).truncatingRemainder(dividingBy: 0.5)
+            buffer.floatChannelData![0][i] = Float(sin(2 * .pi * 80 * t) * exp(-t * 15)) * 0.7
+        }
+        try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+
+        let e = Editor(recoveryURL: recovery)
+        e.open([try await video("a.mov", seconds: 6)])
+        try await wait("clip") { e.project.clips.count == 1 && !e.loading }
+        e.addMusic([url])
+        try await wait("ritmo") { !e.rhythms.isEmpty }
+        let song = e.project.music[0], before = e.project
+        #expect(e.rhythms[song.file.id]?.tempo.map { abs($0 - 120) <= 2 } == true && !e.beatTimes.isEmpty)
+        e.cutToBeat(song, pace: .two, zoom: true)
+        #expect(e.project.clips.count >= 5 && e.project.duration == before.duration)
+        e.undo()
+        #expect(e.project == before)
+        e.alignCuts(song, pace: .beat)          // con un solo clip no hay cortes que mover
+        #expect(e.project == before && e.message != nil)
+    }
+
+    @Test func pickingATransitionPlaysJustThatCut() async throws {
+        let e = Editor(recoveryURL: recovery)
+        for name in ["a.mov", "b.mov"] { e.open([try await video(name, seconds: 3)]) }
+        try await wait("clips") { e.project.clips.count == 2 && !e.loading }
+        let before = e.project, second = e.project.clips[1]
+        e.selection = nil
+
+        /// Reproduce hasta que se detiene sola; devuelve por dónde pasó.
+        func watch(_ what: String) async throws -> (from: Ticks, to: Ticks) {
+            let from = e.playhead
+            #expect(e.selection == second.id)
+            try await wait("\(what): arranca") { e.player.rate != 0 }
+            try await wait("\(what): se detiene") { e.player.rate == 0 }
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(e.player.rate == 0 && abs(e.player.currentTime().ticks - e.playhead) <= e.project.frame)
+            return (from, e.playhead)
+        }
+        for kind in [TransitionKind.whip, .burn] {       // la segunda solo cambia el tipo
+            e.setTransition(kind, on: e.project.clips[1])
+            let cut = e.project.layout()[1], seen = try await watch(kind.name)
+            #expect(cut.clip.transition?.kind == kind && cut.overlap > 0)
+            #expect(seen.from < cut.start && seen.to > cut.start + cut.overlap && seen.to < e.project.duration - ticksPerSecond)
+        }
+        e.setTransition(nil, on: e.project.clips[1])     // el corte seco también se muestra
+        #expect(try await watch("corte").to > e.project.layout()[1].start)
+        e.undo(); e.undo(); e.undo()
+        #expect(e.project == before)
+
+        // Si la persona toma el control, la muestra ya no detiene la reproducción.
+        e.previewTransition(second.id)
+        try await wait("arranca") { e.player.rate != 0 }
+        let stop = e.project.layout()[1].start + ticksPerSecond
+        e.togglePlay(); e.togglePlay()
+        try await wait("sigue") { e.playhead > stop + ticksPerSecond / 4 }
+        #expect(e.player.rate != 0)
+        e.player.pause()
+        e.previewTransition(e.project.clips[0].id)       // el primero no tiene unión
+        #expect(e.player.rate == 0)
+    }
 }

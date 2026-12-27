@@ -208,20 +208,28 @@ func readMono(_ asset: AVAsset, _ track: AVAssetTrack, rate: Int) throws -> [Flo
 public enum Beats {
     static let rate = 11_025, hop = 128, window = 512
 
-    /// Pulsos de una canción; vacío si no tiene un ritmo claro.
-    public static func find(_ song: Song) async throws -> [Ticks] {
-        try await Task.detached(priority: .userInitiated) { detect(try readMono(song.asset, song.track, rate: rate)) }.value
+    public static func find(_ song: Song) async throws -> Rhythm {
+        // Se abre de nuevo: al releer un mismo AVAsset, un MP3 sale algo distinto cada vez y movía algunos pulsos.
+        let asset = AVURLAsset(url: song.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return Rhythm() }
+        return try await Task.detached(priority: .userInitiated) { analyze(try readMono(asset, track, rate: rate)) }.value
     }
 
+    /// Pulsos regulares; vacío si no hay un ritmo claro.
     static func detect(_ audio: [Float]) -> [Ticks] {
+        let r = analyze(audio)
+        return r.isSteady ? r.beats : []
+    }
+
+    static func analyze(_ audio: [Float]) -> Rhythm {
         let fps = Double(rate) / Double(hop)
         let count = (audio.count - window) / hop
         guard count > Int(fps * 4), let dft = try? vDSP.DiscreteFourierTransform(
-            count: window, direction: .forward, transformType: .complexComplex, ofType: Float.self) else { return [] }
+            count: window, direction: .forward, transformType: .complexComplex, ofType: Float.self) else { return Rhythm() }
         // 1. Fuerza de los ataques: cuánto crece cada frecuencia respecto al instante anterior.
         let hann = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized, count: window, isHalfWindow: false)
         let zeros = [Float](repeating: 0, count: window)
-        var last = [Float](repeating: 0, count: window / 2), onset = [Float](repeating: 0, count: count)
+        var last = [Float](repeating: 0, count: window / 2), onset = [Float](repeating: 0, count: count), bass = onset
         for i in 0..<count {
             let frame = vDSP.multiply(audio[(i * hop)..<(i * hop + window)], hann)
             let f = dft.transform(real: frame, imaginary: zeros)
@@ -229,6 +237,7 @@ public enum Beats {
             for k in 1..<(window / 2) {
                 let m = log1p(20 * hypot(f.real[k], f.imaginary[k]))
                 if i > 0 { flux += max(0, m - last[k]) }
+                if i > 0, k < 8 { bass[i] += max(0, m - last[k]) }      // bombo y bajo: marcan el compás
                 last[k] = m
             }
             onset[i] = flux
@@ -240,19 +249,55 @@ public enum Beats {
             let a = max(0, i - radius), b = min(count, i + radius + 1)
             return max(0, onset[i] - (sum[b] - sum[a]) / Float(b - a))
         }
-        let deviation = vDSP.rootMeanSquare(onset)
-        guard deviation > 0.5 else { return [] }        // silencio o sonido continuo
-        onset = vDSP.divide(onset, deviation)
+        // Sumas en orden fijo y valores redondeados: así un empate no se decide por el último decimal.
+        let deviation = (onset.reduce(0) { $0 + $1 * $1 } / Float(count)).squareRoot()
+        guard deviation > 0.5 else { return Rhythm() }        // silencio o sonido continuo
+        onset = onset.map { ($0 / deviation * 1024).rounded() / 1024 }
+        bass = bass.map { ($0 * 256).rounded() / 256 }
+        /// Resume los golpes elegidos: su fuerza y cuánto suena la música desde cada uno.
+        func rhythm(_ hits: [Int], steady: Bool) -> Rhythm {
+            let strength = hits.map { i in
+                let near = max(0, i - 2)..<min(count, i + 3)
+                return onset[near].max()! + 2 * bass[near].max()!
+            }
+            let level = hits.indices.map { n -> Float in
+                let a = hits[n] * hop, b = n + 1 < hits.count ? hits[n + 1] * hop : min(audio.count, a + rate / 2)
+                return b > a ? vDSP.rootMeanSquare(audio[a..<b]) : 0
+            }
+            // El ataque se nota cuando entra a la ventana: se compensa.
+            let ticksPerSample = Double(ticksPerSecond) / Double(rate)
+            let times = hits.map { Ticks(Double($0 * hop + window * 3 / 4) * ticksPerSample) }
+            return Rhythm(beats: times, strength: strength, level: level, isSteady: steady)
+        }
+        /// Sin pulso regular: los golpes que más sobresalen, a un tercio de segundo o más entre sí.
+        func accents() -> Rhythm {
+            let gap = Int(fps / 3)
+            let hits = (0..<count).filter { i in
+                onset[i] > 2 && onset[i] == onset[max(0, i - gap)..<min(count, i + gap + 1)].max()!
+            }
+            return rhythm(hits, steady: false)
+        }
         // 2. Tempo: la separación en que los ataques más se repiten, prefiriendo cerca de 120 por minuto.
         let lags = Int(fps * 60 / 190)...Int(fps * 60 / 65)
-        func similarity(_ lag: Int) -> Float { vDSP.dot(onset[0..<(count - lag)], onset[lag..<count]) / Float(count - lag) }
+        func similarity(_ lag: Int) -> Float {
+            onset.withUnsafeBufferPointer { o in
+                var sum: Float = 0
+                for i in 0..<(count - lag) { sum += o[i] * o[i + lag] }
+                return sum / Float(count - lag)
+            }
+        }
         let scores = lags.map { lag -> Float in
             let octaves = log2(Double(lag) / (fps * 0.5))
             return similarity(lag) * Float(exp(-0.5 * pow(octaves / 0.9, 2)))
         }
         let best = scores.indices.max { scores[$0] < scores[$1] }!
-        let period = Double(lags.lowerBound + best)
-        guard similarity(Int(period)) > 0.12 else { return [] }
+        // Con decimales (vértice de la parábola): con enteros, un tempo intermedio cambiaba de valor por un redondeo.
+        var period = Double(lags.lowerBound + best)
+        if best > 0, best + 1 < scores.count {
+            let (l, m, r) = (scores[best - 1], scores[best], scores[best + 1]), bend = l - 2 * m + r
+            if bend < 0 { period += Double(min(max((l - r) / (2 * bend), -0.5), 0.5)) }
+        }
+        guard similarity(lags.lowerBound + best) > 0.12 else { return accents() }
         // 3. Pulsos: el camino que une ataques fuertes con separación regular.
         var score = onset, from = [Int](repeating: -1, count: count)
         for i in Int(period / 2)..<count {
@@ -267,12 +312,7 @@ public enum Beats {
         var i = (max(0, count - Int(period) - 1)..<count).max { score[$0] < score[$1] }!
         var beats: [Int] = []
         while i >= 0 { beats.append(i); i = from[i] }
-        // El ataque se nota cuando entra a la ventana: se compensa media ventana.
-        let ticksPerSample = Double(ticksPerSecond) / Double(rate)
-        return beats.reversed().map { beat -> Ticks in
-            let sample = beat * hop + window * 3 / 4
-            return Ticks(Double(sample) * ticksPerSample)
-        }
+        return rhythm(beats.reversed(), steady: true)
     }
 }
 

@@ -295,13 +295,15 @@ struct TimelineView: View {
         laneItem(song.id, at: song.at, duration: song.duration, height: musicHeight, color: .purple) {
             ZStack(alignment: .topLeading) {
                 waveform(song)
+                beatMarks(song)
                 // Lo que pasa del final del video no se escucha.
                 if song.at + song.duration > total {
                     let visible = x(max(0, total - song.at))
                     Color.black.opacity(0.55).frame(width: max(0, x(song.duration) - visible)).offset(x: visible)
                 }
                 Label(song.file.name, systemImage: "music.note").font(.caption2).lineLimit(1)
-                    .padding(.leading, 12).padding(.top, 2)
+                    .padding(.horizontal, 5).background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(.leading, 12).padding(.top, 15)
             }
         } move: { p, d in
             p.updateMusic(song.id) { $0.at += d }
@@ -311,6 +313,37 @@ struct TimelineView: View {
                 let d = leading ? min(max(d, -min(s.at, s.start)), s.duration - frame) : d
                 if leading { s.at += d; s.start += d; s.duration -= d } else { s.duration += d }
             }
+        }
+    }
+
+    /// Rayas en los golpes (más altas al empezar el compás) y rombos en los grandes momentos.
+    @ViewBuilder private func beatMarks(_ song: MusicClip) -> some View {
+        if let rhythm = editor.rhythms[song.file.id], !rhythm.beats.isEmpty {
+            let width = x(song.duration), chunk: CGFloat = 800
+            let gap = x(rhythm.beats.last! - rhythm.beats[0]) / CGFloat(max(rhythm.beats.count - 1, 1))
+            // Muy alejado, solo lo importante: miles de rayas juntas no se leen.
+            let marks = (gap >= 5 ? rhythm.beats.map { ($0, CGFloat(6)) } : []) + (gap >= 1.5 ? rhythm.bars.map { ($0, CGFloat(12)) } : [])
+            LazyHStack(spacing: 0) {
+                ForEach(0..<max(1, Int(ceil(width / chunk))), id: \.self) { i in
+                    SwiftUI.Canvas { context, size in
+                        func place(_ t: Ticks) -> CGFloat? {
+                            let p = x(t - song.start) - CGFloat(i) * chunk
+                            return p >= -5 && p <= size.width + 5 && t >= song.start ? p : nil
+                        }
+                        for (t, h) in marks {
+                            if let p = place(t) { context.fill(Path(CGRect(x: p - 0.5, y: 0, width: 1.5, height: h)), with: .color(.white.opacity(0.8))) }
+                        }
+                        for t in rhythm.moments {
+                            guard let p = place(t) else { continue }
+                            context.fill(Path(CGRect(x: p - 0.75, y: 0, width: 1.5, height: size.height)), with: .color(.yellow))
+                            context.fill(Path { $0.addLines([CGPoint(x: p, y: 0), CGPoint(x: p + 5, y: 5), CGPoint(x: p, y: 10), CGPoint(x: p - 5, y: 5)]) }, with: .color(.yellow))
+                        }
+                    }
+                    .frame(width: min(chunk, width - CGFloat(i) * chunk), height: musicHeight)
+                }
+            }
+            .frame(width: width, height: musicHeight, alignment: .leading)
+            .allowsHitTesting(false).accessibilityHidden(true)
         }
     }
 
@@ -374,6 +407,11 @@ struct TimelineView: View {
         let origin = realEdge(id, matching: edge)
         var d = ticks(dx)
         if abs(x(origin + d - editor.playhead)) < 8 { d = editor.playhead - origin }
+        // El inicio de un clip no se mueve al recortarlo, y una canción lleva sus golpes consigo.
+        else if editor.project.startOf(id) != origin, !editor.project.music.contains(where: { $0.id == id }),
+                let beat = editor.beatTimes.min(by: { abs($0 - origin - d) < abs($1 - origin - d) }), abs(x(origin + d - beat)) < 6 {
+            d = beat - origin
+        }
         if ended {
             draft = nil
             editor.edit { change(&$0, d) }

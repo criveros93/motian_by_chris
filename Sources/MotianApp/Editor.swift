@@ -48,7 +48,8 @@ final class Editor {
     private(set) var work: (label: String, progress: Double)?
     private var workTask: Task<Void, Never>?
     private var analyses: [UUID: Analysis] = [:]
-    private var beats: [UUID: [Ticks]] = [:]
+    private(set) var rhythms: [UUID: Rhythm] = [:]      // por canción
+    private var findingBeats = false
     private var previews: [String: CGImage] = [:]
     private var previewQueue: Task<Void, Never>?
     var scope: ScopeKind? { didSet { watchScope() } }
@@ -62,6 +63,7 @@ final class Editor {
     private var lastKey: String?
     private var seeking = false
     private var pendingSeek: Ticks?
+    private var trailer: (end: Ticks, waiting: Bool)?   // muestra de una transición: dónde parar y si aún no arranca
     private var exportTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
     private var started = false
@@ -90,6 +92,11 @@ final class Editor {
                 guard let self else { return }
                 self.playing = self.player.rate != 0
                 if self.playing && !self.seeking { self.playhead = min(max(0, time.ticks), self.project.duration) }
+                if self.playing, !self.seeking, let t = self.trailer, !t.waiting, self.playhead >= t.end {
+                    self.player.pause()
+                    self.playing = false
+                    self.seek(t.end)
+                }
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
@@ -151,6 +158,7 @@ final class Editor {
             }
         } catch { message = error.localizedDescription }
         listen()
+        findBeats()
     }
 
     func split() {
@@ -358,12 +366,12 @@ final class Editor {
                     ref = loaded.reference()
                     library.songs[ref.id] = loaded
                 }
-                if beats[ref.id] == nil, let s = library.songs[ref.id] { beats[ref.id] = try await Beats.find(s) }
+                if rhythms[ref.id] == nil, let s = library.songs[ref.id] { rhythms[ref.id] = try await Beats.find(s) }
                 file = ref
             }
             let facts = library.media.mapValues { (fps: $0.fps, landscape: $0.size.width > $0.size.height) }
             let movie = try AutoMovie(style: style, length: seconds.map { Ticks($0) * ticksPerSecond }, aspect: aspect, title: title,
-                                      song: file, beats: file.flatMap { beats[$0.id] } ?? [])
+                                      song: file, beats: file.flatMap { rhythms[$0.id] }.map { $0.isSteady ? $0.beats : [] } ?? [])
                 .build(media: refs, facts: facts, analysis: analyses)
             let made = Int((Double(movie.duration) / Double(ticksPerSecond)).rounded())
             message = "Created a \(made)-second movie from \(movie.clips.count) moments. Everything is editable; press ⌘Z to go back."
@@ -534,6 +542,42 @@ final class Editor {
         edit { $0.update(clip.id) { $0.keys = keys } }
     }
 
+    // MARK: Ritmo
+
+    /// Busca los golpes de las canciones nuevas, en segundo plano.
+    private func findBeats() {
+        guard !findingBeats, let id = project.music.map(\.file.id).first(where: { rhythms[$0] == nil && library.songs[$0] != nil }),
+              let song = library.songs[id] else { return }
+        findingBeats = true
+        Task {
+            let found = (try? await Beats.find(song)) ?? Rhythm()
+            // Mientras tanto pudo abrirse otro proyecto.
+            if library.songs[id] != nil { rhythms[id] = found }
+            findingBeats = false
+            findBeats()
+        }
+    }
+
+    func cutToBeat(_ song: MusicClip, pace: BeatPace, zoom: Bool) {
+        guard let times = rhythms[song.file.id]?.times(pace) else { return }
+        var made = 0
+        edit { made = $0.cut(at: song.onTimeline(times), zoom: zoom) }
+        message = made == 0 ? "No new cuts fit here. Make sure the song plays under your video." : "Made \(made) cuts on the music. Press ⌘Z to undo."
+    }
+
+    func alignCuts(_ song: MusicClip, pace: BeatPace) {
+        guard let times = rhythms[song.file.id]?.times(pace) else { return }
+        guard project.clips.count > 1 else { return message = "Add at least two clips, or use Cut Video to Music." }
+        var moved = 0
+        edit { moved = $0.align(to: song.onTimeline(times)) }
+        message = moved == 0 ? "Your cuts already match the music." : "Moved \(moved) cuts to the music. Press ⌘Z to undo."
+    }
+
+    /// Golpes de todas las canciones en la línea de tiempo: los bordes se pegan a ellos al arrastrar.
+    var beatTimes: [Ticks] {
+        project.music.flatMap { song in rhythms[song.file.id].map { song.onTimeline($0.beats + $0.moments) } ?? [] }
+    }
+
     // MARK: Música y voz
 
     /// Si alguna canción debe bajar al hablar, escucha los videos que falten (en segundo plano).
@@ -594,6 +638,7 @@ final class Editor {
             playing = false
             seek(playhead)
         } else {
+            trailer = nil
             if playhead >= project.duration - project.frame { seek(0) }
             player.play()
         }
@@ -604,9 +649,31 @@ final class Editor {
         seek(playhead + Ticks(frames) * project.frame)
     }
 
+    /// Pone (o quita) la transición con el clip anterior y la muestra en el visor.
+    func setTransition(_ kind: TransitionKind?, on clip: TimelineClip) {
+        guard !busy else { return }
+        edit { $0.update(clip.id) { c in
+            c.transition = kind.map { Transition(kind: $0, duration: c.transition?.duration ?? ticksPerSecond / 2) }
+        } }
+        previewTransition(clip.id)
+    }
+
+    /// Reproduce solo la unión: un poco antes, la transición y un poco después.
+    func previewTransition(_ id: UUID) {
+        guard !busy, let placed = project.layout().first(where: { $0.clip.id == id }), placed.start > 0 else { return }
+        message = placed.clip.transition != nil && placed.overlap == 0 ? "These clips are too short for a transition." : nil
+        // Sin esto, al empezar en el clip anterior el panel pasaría a ese clip.
+        selection = id
+        let margin = ticksPerSecond * 4 / 5
+        player.pause()
+        seek(placed.start - margin)
+        trailer = (min(project.snap(placed.start + placed.overlap + margin), project.duration - project.frame), true)
+    }
+
     /// Mientras se arrastra solo se atiende la última posición pedida.
     func seek(_ t: Ticks) {
         guard player.currentItem != nil else { return }
+        trailer = nil
         playhead = min(max(0, project.snap(t)), max(0, project.duration - project.frame))
         pendingSeek = playhead
         runSeek()
@@ -620,6 +687,10 @@ final class Editor {
             Task { @MainActor in
                 self.seeking = false
                 self.runSeek()
+                if !self.seeking, !self.busy, self.trailer?.waiting == true {
+                    self.trailer?.waiting = false
+                    self.player.play()
+                }
             }
         }
     }
@@ -866,7 +937,7 @@ final class Editor {
         library = l
         previews = [:]
         analyses = [:]
-        beats = [:]
+        rhythms = [:]
         fileURL = file
         apply(p)
         dirty = d

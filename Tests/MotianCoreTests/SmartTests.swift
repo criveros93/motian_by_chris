@@ -25,6 +25,66 @@ import Testing
         #expect(Beats.detect((0..<(Beats.rate * 10)).map { 0.3 * sin(Float($0) * 0.2) }).isEmpty)
     }
 
+    @Test func findsBarsAndBigMoments() {
+        // 120 por minuto: suave 8 s, fuerte 8 s, suave 8 s. El primer golpe de cada compás pega más.
+        let beat = Beats.rate / 2, soft = drums(bpm: 120, seconds: 24)
+        let song = soft.enumerated().map { i, v -> Float in
+            let loud: Float = i >= 8 * Beats.rate && i < 16 * Beats.rate ? 1 : 0.3
+            return v * loud * (i / beat % 4 == 0 ? 1 : 0.55)
+        }
+        let r = Beats.analyze(song)
+        #expect(r.isSteady && r.tempo.map { abs($0 - 120) <= 2 } == true)
+        let bars = r.bars.map { Double($0) / 60_000 }.dropFirst().dropLast()
+        #expect(bars.allSatisfy { abs($0 - ($0 / 2).rounded() * 2) < 0.06 }, "\(bars)")
+        let moments = r.moments.map { Double($0) / 60_000 }
+        #expect(moments.count == 2 && abs(moments[0] - 8) < 0.1 && abs(moments[1] - 16) < 0.1, "\(moments)")
+        #expect(r.times(.two).count >= r.bars.count * 2 - 1 && r.times(.beat).count > r.times(.two).count)
+    }
+
+    @Test func irregularMusicUsesItsHits() {
+        let hits = [0.7, 1.9, 2.4, 4.3, 5.0, 7.1, 8.8, 9.3]
+        var seed: UInt64 = 5
+        func noise() -> Float { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Float(seed >> 33) / Float(1 << 31) - 0.5 }
+        let audio = (0..<(Beats.rate * 11)).map { i -> Float in
+            let t = Double(i) / Double(Beats.rate)
+            return hits.filter { $0 <= t }.reduce(noise() * 0.002) { $0 + noise() * Float(exp(-(t - $1) * 9)) }
+        }
+        let found = Beats.analyze(audio).beats.map { Double($0) / 60_000 }
+        for h in hits { #expect(found.contains { abs($0 - h) < 0.06 }, "\(h) en \(found)") }
+    }
+
+    @Test func cutsAndAlignsToTheMusic() {
+        var p = Project()
+        let ref = MediaRef(path: "/a.mov", duration: 10 * ticksPerSecond)
+        p.media = [ref]
+        for _ in 0..<3 { p.insert(mediaID: ref.id, sourceFPS: 30) }
+        for c in p.clips { p.trim(c.id, startBy: 2 * ticksPerSecond, endBy: -41 * ticksPerSecond / 10) }       // 3.9 s cada uno
+        var song = MusicClip(file: MediaRef(path: "/s.mp3", duration: 60 * ticksPerSecond), at: ticksPerSecond)
+        song.start = 10 * ticksPerSecond
+        let beats = song.onTimeline((0..<120).map { Ticks($0) * ticksPerSecond / 2 })
+        #expect(beats.first == ticksPerSecond)
+
+        var cut = p
+        let made = cut.cut(at: beats, zoom: true)
+        #expect(made > 15 && cut.duration == p.duration && cut.clips.count == 3 + made)
+        #expect(Set(cut.clips.map { ($0.place.scale * 100).rounded() }) == [100, 115])
+        let again = cut.cut(at: beats, zoom: true)
+        #expect(again == 0)         // repetirlo no hace trocitos
+
+        var aligned = p
+        aligned.applyTransitionToAll(Transition(kind: .zoom))
+        let moved = aligned.align(to: beats)
+        #expect(moved == 2 && aligned.clips.count == 3)
+        for l in aligned.layout().dropFirst() { #expect(beats.contains { abs($0 - l.start - l.overlap / 2) <= p.frame }) }
+
+        // Sin video de sobra no se puede alargar: se usa un golpe anterior.
+        var full = Project()
+        full.media = [ref]
+        for _ in 0..<2 { full.insert(mediaID: ref.id, sourceFPS: 30) }
+        full.align(to: [9 * ticksPerSecond, 101 * ticksPerSecond / 10])
+        #expect(full.layout()[1].start == 9 * ticksPerSecond)
+    }
+
     @Test func silencesAreFound() {
         let rate = 8000
         let audio = (0..<(rate * 6)).map { i -> Float in

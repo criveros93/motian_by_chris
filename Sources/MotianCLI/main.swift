@@ -6,6 +6,7 @@
 //   MotianCLI voz          <idioma> <video>
 //   MotianCLI herramientas <carpeta> <video> [segundo]
 //   MotianCLI rampa        <carpeta> <video> <segundo> <rampa> [mudo]
+//   MotianCLI ritmo        - <canción>...
 //   MotianCLI union        <carpeta> <canción o -> <video>...
 import AppKit
 import AVFoundation
@@ -157,6 +158,16 @@ case "rampa":
         try await r.export(to: dir.appendingPathComponent("\(name)-\(args[4]).mov"), format: .hevc) { _ in }
     }
 
+case "ritmo":
+    for path in args[3...] {
+        let song = try await Song(url: URL(fileURLWithPath: path)), mark = Date(), r = try await Beats.find(song)
+        let gaps = zip(r.beats, r.beats.dropFirst()).map { Double($1 - $0) / 60_000 }.sorted()
+        let even = gaps.filter { abs($0 / gaps[gaps.count / 2] - 1) < 0.08 }.count
+        print(song.url.lastPathComponent, song.duration / ticksPerSecond, "s, análisis", String(format: "%.1f s", Date().timeIntervalSince(mark)))
+        print("  tempo", r.tempo ?? 0, "pulsos", r.beats.count, "parejos", even * 100 / max(gaps.count, 1), "% compases", r.bars.count)
+        print("  momentos", r.moments.map { String(format: "%d:%02d", $0 / ticksPerSecond / 60, $0 / ticksPerSecond % 60) }.joined(separator: " "))
+    }
+
 case "transiciones":
     var (p, library) = try await build(Array(args[3...4]), from: 0, seconds: 2)
     var cells: [(String, CGImage)] = []
@@ -238,7 +249,7 @@ case "pelicula":
         let s = try await Song(url: URL(fileURLWithPath: args[4]))
         song = s.reference()
         library.songs[song!.id] = s
-        beats = try await Beats.find(s)
+        beats = try await Beats.find(s).beats
         print("pulsos:", beats.count)
     }
     let style = MovieStyle.find(args[3])!

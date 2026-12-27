@@ -276,20 +276,25 @@ struct ClipInspector: View {
         } else {
             Text("Transition from Previous Clip").font(.headline)
             LazyVGrid(columns: columns, spacing: 6) {
-                Tile(name: "None", selected: clip.transition == nil) { change { $0.transition = nil } } content: {
+                Tile(name: "None", selected: clip.transition == nil) { editor.setTransition(nil, on: clip) } content: {
                     Image(systemName: "nosign").font(.title2)
                 }
                 ForEach(TransitionKind.allCases) { kind in
                     Tile(name: kind.name, selected: clip.transition?.kind == kind) {
-                        change { $0.transition = Transition(kind: kind, duration: $0.transition?.duration ?? ticksPerSecond / 2) }
+                        editor.setTransition(kind, on: clip)
                     } content: { Image(systemName: kind.symbol).font(.title2) }
                 }
             }
             if let t = clip.transition {
                 ValueSlider(title: "Duration", value: Binding { Double(t.duration) / Double(ticksPerSecond) } set: { v in
                     change("transition") { $0.transition?.duration = Ticks(v * Double(ticksPerSecond)) }
-                }, range: 0.1...2, text: seconds, done: editor.endGesture)
+                }, range: 0.1...2, text: seconds, done: {
+                    editor.endGesture()
+                    editor.previewTransition(clip.id)
+                })
             }
+            Button("Preview", systemImage: "play.fill") { editor.previewTransition(clip.id) }
+                .help("Play just this cut")
             Button("Apply to All Cuts") { editor.edit { $0.applyTransitionToAll(clip.transition) } }
         }
     }
@@ -359,6 +364,8 @@ struct TitleInspector: View {
 struct MusicInspector: View {
     let editor: Editor
     let song: MusicClip
+    @State private var pace = BeatPace.bar
+    @State private var zoom = true
 
     private func change(_ key: String, _ body: @escaping (inout MusicClip) -> Void) {
         editor.edit("\(song.id)/\(key)") { $0.updateMusic(song.id, body) }
@@ -372,6 +379,48 @@ struct MusicInspector: View {
     var body: some View {
         Text("Music").font(.headline)
         Text(song.file.name).foregroundStyle(.secondary).lineLimit(2)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                beat
+                Divider()
+                sound
+            }
+            .padding(.trailing, 8)
+        }
+    }
+
+    @ViewBuilder private var beat: some View {
+        Text("Cut to the Music").font(.headline)
+        if let rhythm = editor.rhythms[song.file.id] {
+            if rhythm.beats.isEmpty {
+                Text("No clear beats found in this song.").foregroundStyle(.secondary)
+            } else {
+                Text(summary(rhythm)).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Picker("Cut on", selection: $pace) {
+                    ForEach(BeatPace.allCases) { p in Text("\(p.name) (\(song.onTimeline(rhythm.times(p)).count { $0 < editor.project.duration }))").tag(p) }
+                }
+                Toggle("Alternate zoom", isOn: $zoom).help("Zooms in on every other piece, so each cut is easy to see")
+                Button { editor.cutToBeat(song, pace: pace, zoom: zoom) } label: {
+                    Label("Cut Video to Music", systemImage: "scissors").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                Button { editor.alignCuts(song, pace: pace) } label: {
+                    Label("Move My Cuts to the Music", systemImage: "arrow.left.and.right").frame(maxWidth: .infinity)
+                }
+                .help("Trims your clips so each existing cut lands on the music")
+            }
+        } else {
+            HStack { ProgressView().controlSize(.small); Text("Listening to the song…").foregroundStyle(.secondary) }
+        }
+    }
+
+    private func summary(_ r: Rhythm) -> String {
+        let moments = r.moments.count == 1 ? "1 big moment" : "\(r.moments.count) big moments"
+        return r.tempo.map { "\($0) beats per minute · \(moments)" } ?? "No steady beat, so the clearest hits are used · \(moments)"
+    }
+
+    @ViewBuilder private var sound: some View {
+        Text("Sound").font(.headline)
         ValueSlider(title: "Volume", value: Binding { Double(song.volume) } set: { v in change("volume") { $0.volume = Float(v) } },
                     range: 0...1, text: percent, done: editor.endGesture)
         fade("Fade In", \.fadeIn)
@@ -385,6 +434,5 @@ struct MusicInspector: View {
             editor.edit { p in for clip in p.clips { p.update(clip.id) { $0.volume = 0 } } }
         }
         Button("Delete Song", role: .destructive, action: editor.deleteSelection)
-        Spacer()
     }
 }

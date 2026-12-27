@@ -17,7 +17,7 @@ cat > $APP/Contents/Info.plist <<'P'
 <key>CFBundleIdentifier</key><string>local.motian.editor</string>
 <key>CFBundleName</key><string>Motian</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.5</string>
+<key>CFBundleShortVersionString</key><string>0.7</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Motian turns the speech in your videos into captions, on this Mac.</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleLocalizations</key><array><string>en</string></array>

@@ -14,9 +14,10 @@ It is written in Swift with SwiftUI, AVFoundation, and Metal, with no external d
 
 **Editing**
 - Join, split, trim, reorder, and duplicate clips on the timeline.
-- 12 transitions, including dissolve, zoom, whip pan, flash, and burn.
+- 12 transitions, including dissolve, zoom, whip pan, flash, and burn. Pick one and the viewer plays that cut right away.
 - Text with 8 styles and animations.
 - Music with waveforms, fades, and automatic lowering when someone speaks.
+- Cut to the music: Motian finds the beats, bars, and big moments of a song, then cuts your video on them or moves your existing cuts to match.
 - Undo and redo, autosave, and recovery of your work.
 
 **Effects and color**

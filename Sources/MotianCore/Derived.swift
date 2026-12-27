@@ -160,14 +160,30 @@ public enum VoiceIsolation {
         if !FileManager.default.fileExists(atPath: file.path) {
             let temp = file.deletingPathExtension().appendingPathExtension("\(UUID().uuidString).caf")
             defer { try? FileManager.default.removeItem(at: temp) }
-            try await onOwnThread { stop in try render(span, media, temp, stop, progress) }
+            try await onOwnThread { stop in try render(try readStereo(media, span), temp, stop, progress) }
             try FileManager.default.moveItem(at: temp, to: file)
         }
         return try await Song(url: file)
     }
 
-    private static func render(_ span: Span, _ media: Media, _ url: URL, _ stop: Stop, _ progress: (Double) -> Void) throws {
-        let pcm = try readStereo(media, span), count = pcm.count / 2
+    /// Solo la voz de un tramo de una canción, en un archivo temporal que borra quien lo pide.
+    static func vocals(_ song: Song, from start: Ticks, length: Ticks) async throws -> Song {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("motian-\(UUID().uuidString).caf")
+        do {
+            try await onOwnThread { stop in
+                let range = CMTimeRange(start: song.offset, duration: CMTime(ticks: song.duration))
+                let pcm = try readStereo(song.asset, song.track, range, from: song.offset + CMTime(ticks: start), length: length)
+                try render(pcm, file, stop) { _ in }
+            }
+            return try await Song(url: file)
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+    }
+
+    private static func render(_ pcm: [Float], _ url: URL, _ stop: Stop, _ progress: (Double) -> Void) throws {
+        let count = pcm.count / 2
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
         guard count > 0, let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))
         else { throw MotianError.message("Not enough memory") }

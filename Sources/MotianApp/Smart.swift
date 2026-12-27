@@ -164,6 +164,7 @@ struct CaptionSheet: View {
     let editor: Editor
     @Environment(\.dismiss) private var dismiss
     @State private var languages: [Locale] = []
+    @State private var source = Captions.Source.speech
     @AppStorage("captionLanguage") private var language = ""
     @AppStorage("captionStyle") private var style = CaptionStyle.highlight
 
@@ -172,6 +173,13 @@ struct CaptionSheet: View {
             Text("Captions").font(.title2.bold())
             Text("Motian listens to your clips and writes the captions. This happens on your Mac; the first time you use a language, macOS may need to download it.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if editor.project.music.contains(where: \.isSong) {
+                Picker("Listen to", selection: $source) { ForEach(Captions.Source.allCases) { Text($0.name).tag($0) } }
+                if source == .lyrics {
+                    Text("Sung words are hard to recognize, so some may be missing or wrong. You can edit them afterward.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Picker("Spoken language", selection: $language) {
                 ForEach(languages, id: \.identifier) { l in
                     Text(Locale(identifier: "en").localizedString(forIdentifier: l.identifier) ?? l.identifier).tag(l.identifier)
@@ -187,7 +195,7 @@ struct CaptionSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Create Captions") {
                     dismiss()
-                    editor.makeCaptions(language: Locale(identifier: language), style: style)
+                    editor.makeCaptions(language: Locale(identifier: language), style: style, source: source)
                 }
                 .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                 .disabled(!languages.contains { $0.identifier == language })

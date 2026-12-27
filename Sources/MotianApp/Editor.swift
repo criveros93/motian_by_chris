@@ -62,6 +62,7 @@ final class Editor {
     fileprivate(set) var recording: Recording?
     fileprivate var sample: AVAudioPlayer?      // para escuchar un efecto antes de ponerlo
     var message: String?
+    var problem: String?        // algo que se pidió y no se pudo hacer: se avisa en una ventana
 
     private var undoStack: [Project] = []
     private var redoStack: [Project] = []
@@ -202,7 +203,9 @@ final class Editor {
     func addTitle() {
         guard !project.clips.isEmpty else { return }
         var title = Title(at: playhead)
-        title.duration = min(title.duration, max(project.frame, project.duration - playhead))
+        // Al final del video no cabría: se coloca para que termine con él.
+        if project.duration - playhead < ticksPerSecond { title.at = project.snap(max(0, project.duration - title.duration)) }
+        title.duration = min(title.duration, max(project.frame, project.duration - title.at))
         edit { p in
             p.titles.append(title)
             selection = title.id
@@ -315,10 +318,15 @@ final class Editor {
             } catch {
                 change = nil
                 message = Task.isCancelled ? "\(label) canceled" : error.localizedDescription
+                if !Task.isCancelled { problem = message }
             }
             work = nil
             loading = false
-            if let change { edit(nil, change) }
+            if let change {
+                edit(nil, change)
+                // Si el trabajo movió el cabezal, que la imagen lo acompañe.
+                if player.currentTime().ticks != playhead { seek(playhead) }
+            }
         }
     }
 
@@ -399,14 +407,21 @@ final class Editor {
         }
     }
 
-    func makeCaptions(language: Locale, style: CaptionStyle = .classic) {
+    func makeCaptions(language: Locale, style: CaptionStyle = .classic, source: Captions.Source = .speech) {
         run("Captions") { [self] in
             work?.progress = -1     // sin avance conocido
-            let words = try await Captions.transcribe(project, library: library, language: language)
+            let words = try await Captions.transcribe(project, library: library, language: language, source: source)
             let vertical = Render.canvasSize(project, library).map { $0.height > $0.width } ?? false
             let titles = Captions.titles(words, project: project, vertical: vertical, style: style)
-            guard !titles.isEmpty else { throw MotianError.message("No speech found in your clips") }
-            message = "Added \(titles.count) captions. Click one in the timeline to edit it."
+            guard let first = titles.first else {
+                if source == .lyrics { throw MotianError.message("Motian couldn't make out the lyrics of this part of the song. You can type them with the Text button.") }
+                throw MotianError.message("No one is talking in your clips, so there's nothing to caption."
+                    + (project.music.contains(where: \.isSong) ? " To caption the song instead, open Captions and choose “\(Captions.Source.lyrics.name)”." : ""))
+            }
+            message = titles.count == 1 ? "Added 1 caption. Click it in the timeline to edit it." : "Added \(titles.count) captions. Click one in the timeline to edit it."
+            // Ir al primero, para que se vea el resultado.
+            playhead = project.snap(first.at + first.duration / 2)
+            selection = first.id
             return { p in
                 p.titles.removeAll(where: \.isCaption)
                 p.titles += titles

@@ -515,4 +515,20 @@ import Testing
         e.undo()
         #expect(e.picking == nil)       // el proyecto cambió: se cancela la elección
     }
+
+    @Test func captionsExplainWhyThereAreNone() async throws {
+        let e = Editor(recoveryURL: recovery)
+        e.open([try await video("a.mov", seconds: 4)])
+        try await wait("clip") { !e.project.clips.isEmpty && !e.loading }
+        for source in Captions.Source.allCases {
+            e.makeCaptions(language: Locale(identifier: "en_US"), source: source)
+            try await wait("aviso") { !e.busy }
+            #expect(e.problem?.isEmpty == false && !e.hasCaptions)
+            e.problem = nil
+        }
+        // Un texto añadido al final del video se puede leer.
+        e.seek(e.project.duration)
+        e.addTitle()
+        #expect(e.project.titles[0].duration >= ticksPerSecond && e.project.titles[0].at + e.project.titles[0].duration == e.project.duration)
+    }
 }

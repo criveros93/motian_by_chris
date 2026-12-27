@@ -9,6 +9,13 @@ public enum Captions {
         public init(text: String, start: Ticks, end: Ticks) { self.text = text; self.start = start; self.end = end }
     }
 
+    /// De dónde salen las palabras.
+    public enum Source: String, CaseIterable, Identifiable, Sendable {
+        case speech, lyrics
+        public var id: String { rawValue }
+        public var name: String { self == .speech ? "People talking in my clips" : "Lyrics of my music" }
+    }
+
     public static func languages() async -> [Locale] {
         await SpeechTranscriber.supportedLocales.sorted {
             (Locale(identifier: "en").localizedString(forIdentifier: $0.identifier) ?? "") <
@@ -17,9 +24,28 @@ public enum Captions {
     }
 
     /// La primera vez con un idioma, macOS descarga su modelo.
-    public static func transcribe(_ project: Project, library: Library, language: Locale) async throws -> [Word] {
-        var spoken = project
-        spoken.music.removeAll { $0.role != .voice }       // la letra de la canción no debe salir como subtítulo
+    public static func transcribe(_ project: Project, library: Library, language: Locale, source: Source = .speech) async throws -> [Word] {
+        var spoken = project, library = library, extra: [URL] = []
+        defer { for file in extra { try? FileManager.default.removeItem(at: file) } }
+        if source == .lyrics {
+            // Los instrumentos confunden al reconocedor: se escucha solo la voz de cada canción.
+            var sung: [MusicClip] = []
+            for var clip in project.music where clip.isSong && clip.at < project.duration {
+                guard let song = library.songs[clip.file.id] else { continue }
+                clip.duration = min(clip.duration, project.duration - clip.at)
+                let voice = try await VoiceIsolation.vocals(song, from: clip.start, length: clip.duration)
+                extra.append(voice.url)
+                clip.file = voice.reference()
+                library.songs[clip.file.id] = voice
+                (clip.start, clip.duration, clip.role) = (0, min(clip.duration, voice.duration), .voice)
+                (clip.fadeIn, clip.fadeOut, clip.duck) = (0, 0, nil)
+                sung.append(clip)
+            }
+            guard !sung.isEmpty else { throw MotianError.message("There's no music under your video") }
+            spoken.music = sung
+            for clip in spoken.allClips { spoken.update(clip.id) { $0.volume = 0 } }
+        }
+        spoken.music.removeAll { $0.role != .voice }       // la letra de la canción solo sale si se pide
         for i in spoken.music.indices { spoken.music[i].volume = 1 }
         for clip in spoken.allClips { spoken.update(clip.id) { $0.volume = $0.volume == 0 ? 0 : 1 } }
         let render = try Render(project: spoken, library: library)

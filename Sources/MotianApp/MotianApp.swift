@@ -41,6 +41,9 @@ struct ContentView: View {
             }
             .preferredColorScheme(.dark).tint(.brandTeal)
         }
+        .alert("Motian", isPresented: Binding { editor.problem != nil } set: { if !$0 { editor.problem = nil } }) {
+            Button("OK") {}
+        } message: { Text(editor.problem ?? "") }
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(\.isFileURL)
             guard !editor.busy, !files.isEmpty else { return false }

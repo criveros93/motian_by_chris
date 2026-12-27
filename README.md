@@ -45,7 +45,7 @@ It is written in Swift with SwiftUI, AVFoundation, and Metal, with no external d
 **Smart tools**
 - **Auto Movie:** picks the best moments, cuts them to the beat of the music, and applies a style.
 - **Styles:** 8 styles that dress the whole project.
-- **Captions:** 8 animated styles that highlight each word as it's spoken.
+- **Captions:** 8 animated styles that highlight each word as it's spoken. They can also try to pick up a song's lyrics.
 - Auto enhance and silence removal.
 
 Captions, analysis, background removal, and voice isolation run on your Mac. Recording your voice asks for microphone access the first time; recordings are saved in `~/Library/Application Support/Motian/Recordings`. macOS may download a language model the first time you create captions in that language.

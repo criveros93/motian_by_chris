@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="710" height="300" viewBox="0 20 710 300">
+  <title>Motian by Chris</title>
+  <desc>Logotipo de edición de video con símbolo de reproducción y tipografía geométrica.</desc>
+  <g transform="translate(65 92)">
+    <rect x="0" y="0" width="112" height="112" rx="27" fill="#25C5B5"/>
+    <path d="M43 29 Q40 28 40 33 V79 Q40 84 44 81 L81 59 Q86 56 81 53Z" fill="#101B2B"/>
+    <path d="M19 33 V79 M27 42 V70" stroke="#101B2B" stroke-width="3" stroke-linecap="round"/>
+  </g>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="13">
+    <g stroke="#152337">
+      <path d="M222 194 V106 L259 158 L296 106 V194"/>
+      <path d="M355 132 C333 132 320 146 320 164 C320 183 333 196 355 196 C376 196 390 183 390 164 C390 146 376 132 355 132Z"/>
+      <path d="M423 112 V177 Q423 195 441 195 M408 135 H444"/>
+      <path d="M469 136 V194"/>
+    </g>
+    <g stroke="#138E86">
+      <path d="M550 137 V194 M550 164 C550 145 537 132 518 132 C498 132 486 146 486 164 C486 182 498 196 518 196 C537 196 550 182 550 164Z"/>
+      <path d="M580 194 V136 M580 157 C582 143 593 132 608 132 C625 132 635 143 635 161 V194"/>
+    </g>
+  </g>
+  <circle cx="469" cy="111" r="7" fill="#152337"/>
+  <text x="223" y="241" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="22" font-weight="500" letter-spacing="3" fill="#526477">by Chris</text>
+</svg>

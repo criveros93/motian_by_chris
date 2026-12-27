@@ -11,10 +11,12 @@ struct ContentView: View {
                 ZStack {
                     Color.black
                     if editor.project.clips.isEmpty {
-                        Button("Import Videos…", action: editor.chooseMedia).controlSize(.large)
+                        Button("Import Videos or Photos…", action: editor.chooseMedia).controlSize(.large)
                             .disabled(editor.busy)
                     } else {
                         PlayerView(player: editor.player)
+                        ViewerOverlay(editor: editor)
+                        if let r = editor.recording { RecordingBadge(started: r.at, editor: editor) }
                         ScopeView(editor: editor).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     }
                 }
@@ -22,7 +24,7 @@ struct ContentView: View {
                 InspectorView(editor: editor).frame(width: 320)
             }
             .frame(minHeight: 450)
-            TimelineView(editor: editor).frame(minHeight: 225, idealHeight: 235, maxHeight: 300)
+            TimelineView(editor: editor).frame(minHeight: 225, idealHeight: 270, maxHeight: 520)
         }
         .frame(minWidth: 1120, minHeight: 730)
         .background(Color.brandNavy)
@@ -67,6 +69,7 @@ struct ContentView: View {
                 else { return event }
                 switch event.keyCode {
                 case 49: if !event.isARepeat { editor.togglePlay() }
+                case 53: if editor.picking != nil { editor.picking = nil } else { return event }
                 case 51, 117: editor.deleteSelection()
                 case 123: editor.step(-1)
                 case 124: editor.step(1)
@@ -90,7 +93,7 @@ struct MotianApp: App {
                 CommandGroup(replacing: .newItem) {
                     Button("New Project", action: editor.newProject).keyboardShortcut("n")
                     Button("Open Project…", action: editor.chooseProject).keyboardShortcut("o")
-                    Button("Import Videos…", action: editor.chooseMedia).keyboardShortcut("i")
+                    Button("Import Videos or Photos…", action: editor.chooseMedia).keyboardShortcut("i")
                 }
                 CommandGroup(replacing: .saveItem) {
                     Button("Save") { editor.save() }.keyboardShortcut("s")
@@ -127,6 +130,10 @@ struct MotianApp: App {
                     Divider()
                     Button("Add Text", action: editor.addTitle).keyboardShortcut("t")
                         .disabled(editor.project.clips.isEmpty || editor.busy)
+                    Button("Add Layer…", action: editor.chooseLayer).keyboardShortcut("l", modifiers: [.command, .shift])
+                        .disabled(editor.project.clips.isEmpty || editor.busy)
+                    Button(editor.recording == nil ? "Record Voice" : "Stop Recording", action: editor.toggleRecording)
+                        .keyboardShortcut("r", modifiers: [.command, .shift]).disabled(editor.project.clips.isEmpty || editor.busy && editor.recording == nil)
                     Button("Add Music…", action: editor.chooseMusic).keyboardShortcut("m", modifiers: [.command, .shift])
                         .disabled(editor.busy)
                     Divider()

@@ -14,6 +14,7 @@ struct BackdropVideo {
     let kind: ColorKind
     let orientedToSource: CGAffineTransform
     let mediaSize: CGSize
+    var photo: Photo?
 }
 
 struct LayerSpec {
@@ -29,11 +30,15 @@ struct LayerSpec {
     var lut: LUTTexture?
     var curves: [SIMD4<Float>]?
     var behind: BackdropVideo?
+    var photo: Photo?
+    var matte: CMPersistentTrackID?
+    var isOverlay = false
+    var follower: Follower?
 
     var clip: TimelineClip { placed.clip }
     var start: Ticks { placed.start }
     var length: Ticks { placed.length }
-    var trackIDs: [CMPersistentTrackID] { [trackID] + echoes + (behind.map { [$0.trackID] } ?? []) }
+    var trackIDs: [CMPersistentTrackID] { [trackID] + echoes + (behind.map { [$0.trackID] } ?? []) + (matte.map { [$0] } ?? []) }
 
     static func fit(_ size: CGSize, _ canvas: CGSize, fill: Bool, focus: CGPoint? = nil) -> CGAffineTransform {
         let sx = canvas.width / size.width, sy = canvas.height / size.height, s = fill ? max(sx, sy) : min(sx, sy)
@@ -63,7 +68,7 @@ struct LayerSpec {
     }
     /// Si algo puede dejar ver lo que hay detrás.
     var isLayered: Bool {
-        clip.chroma != nil || clip.mask != nil || clip.backdrop.kind != .black || !clip.keys.isEmpty || clip.place != Place()
+        isOverlay || photo?.hasAlpha == true || matte != nil || clip.chroma != nil || clip.mask != nil || clip.backdrop.kind != .black || !clip.keys.isEmpty || clip.place != Place()
     }
 }
 
@@ -74,20 +79,34 @@ final class SegmentInstruction: NSObject, AVVideoCompositionInstructionProtocol,
     let requiredSourceTrackIDs: [NSValue]?
     let passthroughTrackID = kCMPersistentTrackID_Invalid
     let layers: [LayerSpec]         // dos durante una transición
+    let overlays: [LayerSpec]       // de abajo hacia arriba
     let transition: TransitionKind
     let titles: [TitleSpec]
-    let start: Ticks, length: Ticks
+    let canvas: CGSize              // todo se calcula en este tamaño, aunque se pida otro
+    let start: Ticks, length: Ticks // la transición completa, aunque el tramo sea una parte
+    var sharp = false               // al exportar más pequeño: dibujar en grande y reducir al final
     let live: Bool                  // es el reproductor: alimenta los monitores
 
-    init(start: Ticks, length: Ticks, layers: [LayerSpec], transition: TransitionKind = .dissolve, titles: [TitleSpec], live: Bool) {
+    init(range: Range<Ticks>, start: Ticks, length: Ticks, canvas: CGSize, layers: [LayerSpec], overlays: [LayerSpec],
+         transition: TransitionKind, titles: [TitleSpec], live: Bool) {
         self.live = live
-        timeRange = CMTimeRange(start: CMTime(ticks: start), duration: CMTime(ticks: length))
+        self.canvas = canvas
+        self.overlays = overlays
+        timeRange = CMTimeRange(start: CMTime(ticks: range.lowerBound), duration: CMTime(ticks: range.upperBound - range.lowerBound))
         self.start = start
         self.length = length
         self.layers = layers
         self.transition = transition
-        self.titles = titles
-        requiredSourceTrackIDs = layers.flatMap(\.trackIDs).map { NSNumber(value: $0) }
+        self.titles = titles.filter { $0.title.at < range.upperBound && $0.title.at + $0.title.duration > range.lowerBound }
+        requiredSourceTrackIDs = (layers + overlays).flatMap(\.trackIDs).map { NSNumber(value: $0) }
+    }
+
+    func sharpened() -> SegmentInstruction {
+        let from = timeRange.start.ticks
+        let copy = SegmentInstruction(range: from..<timeRange.end.ticks, start: start, length: length, canvas: canvas, layers: layers,
+                                      overlays: overlays, transition: transition, titles: titles, live: live)
+        copy.sharp = true
+        return copy
     }
 }
 
@@ -106,12 +125,12 @@ struct Renderer: @unchecked Sendable {
         return Renderer(queue: queue, pipelines: pipelines)
     }
 
-    func run(_ name: String, _ cmd: MTLCommandBuffer, _ textures: [MTLTexture], size: (Int, Int),
+    func run(_ name: String, _ cmd: MTLCommandBuffer, _ textures: [MTLTexture?], size: (Int, Int),
              _ setup: (MTLComputeCommandEncoder) -> Void = { _ in }) throws {
         guard let enc = cmd.makeComputeCommandEncoder(), let pipeline = pipelines[name]
         else { throw MotianError.message("The GPU didn't respond") }
         enc.setComputePipelineState(pipeline)
-        for (i, t) in textures.enumerated() { enc.setTexture(t, index: i) }
+        for (i, t) in textures.enumerated() { if let t { enc.setTexture(t, index: i) } }
         setup(enc)
         enc.dispatchThreadgroups(MTLSize(width: (size.0 + 15) / 16, height: (size.1 + 15) / 16, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
@@ -201,13 +220,20 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
         textures = source
 
         let now = request.compositionTime.ticks
-        let w = CVPixelBufferGetWidth(dst), h = CVPixelBufferGetHeight(dst)
+        let canvas = ins.canvas
+        var w = CVPixelBufferGetWidth(dst), h = CVPixelBufferGetHeight(dst)
+        let shrink = ins.sharp && canvas.width > CGFloat(w) * 1.05
+        if shrink { (w, h) = (Int(canvas.width), Int(canvas.height)) }
         // La vista previa puede pedir un tamaño reducido: todo se calcula en píxeles del lienzo.
-        let canvas = request.renderContext.size
         let scale = SIMD2(Float(canvas.width) / Float(w), Float(canvas.height) / Float(h))
-        let (outRef, out) = try source.make(dst, .rgba16Float, write: true)
+        let (outRef, screen) = try source.make(dst, .rgba16Float, write: true)
         var keep: [Any] = [outRef]
         var borrowed: [MTLTexture] = []
+        var out = screen
+        if shrink {
+            out = try borrow(w, h, device)
+            borrowed.append(out)
+        }
 
         func texture(_ w: Int, _ h: Int) throws -> MTLTexture {
             let t = try borrow(w, h, device)
@@ -225,19 +251,25 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
         }
 
         /// Un cuadro del original, con su color y encuadre, sobre `target`.
-        func shade(_ frame: CVPixelBuffer, kind: ColorKind, recipe: [Float], matrix m: CGAffineTransform, extra: ExtraUniform,
-                   curves: [SIMD4<Float>]?, lut: LUTTexture?, local: Ticks, length: Ticks, glowing: Bool, into target: MTLTexture) throws {
-            let (yRef, y) = try source.make(frame, plane: 0, .r16Unorm)
-            let (cRef, c) = try source.make(frame, plane: 1, .rg16Unorm)
-            keep += [yRef, cRef, frame]
+        func shade(_ frame: CVPixelBuffer, photo: Photo? = nil, kind: ColorKind, recipe: [Float], matrix m: CGAffineTransform, extra: ExtraUniform,
+                   curves: [SIMD4<Float>]?, lut: LUTTexture?, local: Ticks, length: Ticks, glowing: Bool,
+                   overlay: Float? = nil, matte: MTLTexture? = nil, into target: MTLTexture) throws {
+            let y: MTLTexture, c: MTLTexture
+            if let photo { (y, c) = (photo.texture, photo.texture) } else {
+                let (yRef, luma) = try source.make(frame, plane: 0, .r16Unorm), (cRef, color) = try source.make(frame, plane: 1, .rg16Unorm)
+                keep += [yRef, cRef, frame]
+                (y, c) = (luma, color)
+            }
             var u = LayerUniform(), x = extra
             u.row0 = SIMD4(Float(m.a), Float(m.c), Float(m.tx), 0)
             u.row1 = SIMD4(Float(m.b), Float(m.d), Float(m.ty), 0)
-            u.source = SIMD4(Float(CVPixelBufferGetWidth(frame)), Float(CVPixelBufferGetHeight(frame)),
+            // Cuántos píxeles del original caen en uno de salida: al reducir mucho hay que promediarlos.
+            u.row0.w = Float(hypot(m.a, m.b)) * Float(canvas.width) / Float(target.width) / (overlay ?? 1)
+            u.source = SIMD4(photo.map { Float($0.size.width) } ?? Float(CVPixelBufferGetWidth(frame)), photo.map { Float($0.size.height) } ?? Float(CVPixelBufferGetHeight(frame)),
                              Float(canvas.width) / Float(target.width), Float(canvas.height) / Float(target.height))
             u.canvas = SIMD4(Float(canvas.width), Float(canvas.height), Float(now) / Float(ticksPerSecond),
                              Float(local) / Float(ticksPerSecond))
-            u.info = SIMD4(Float(local) / Float(length), Float(kind.rawValue), 0, 0)
+            u.info = SIMD4(Float(local) / Float(length), Float(kind.rawValue), photo == nil ? 0 : 1, overlay == nil ? 0 : 1)
             if let lut {
                 x.lutMin = SIMD4(lut.low, Float(lut.size))
                 x.lutMax = SIMD4(lut.high, x.lutMax.w)
@@ -259,7 +291,7 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
                 blur.edgeMode = .clamp
                 blur.encode(commandBuffer: cmd, sourceTexture: raw, destinationTexture: glow)
             }
-            try gpu.run("shade", cmd, [y, c, target, glow] + (lut.map { [$0.texture] } ?? []), size: (target.width, target.height), bind)
+            try gpu.run("shade", cmd, [y, c, target, glow, lut?.texture, matte], size: (target.width, target.height), bind)
         }
 
         /// Un clip completo: imagen, estela, máscara y lo que se ve detrás.
@@ -267,13 +299,28 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
             let frame = request.sourceFrame(byTrackID: layer.trackID)
             Self.sourceProbe?(frame)
             guard let frame else {      // un hueco en el original no debe detener la reproducción
+                if layer.isOverlay { return }
                 try gpu.run("black", cmd, [target], size: (w, h))
                 return
             }
             let clip = layer.clip, local = now - layer.start
-            let place = clip.place(at: layer.placed.keyTime(at: now)), inverse = place.inverse(canvas)
-            let matrix = layer.canvasToSource(at: local, place: inverse, fill: clip.fill)
+            var place = clip.place(at: layer.placed.keyTime(at: now))
+            if let s = layer.follower?.shift(at: now) {
+                place.x += s.x
+                place.y += s.y
+                place.scale *= s.scale
+            }
+            let inverse = place.inverse(canvas)
+            // Una capa es un lienzo pequeño: sus efectos se calculan dentro de ella y luego se coloca.
+            let matrix = layer.canvasToSource(at: local, place: layer.isOverlay ? .identity : inverse, fill: clip.fill)
             let lookMask = clip.mask.flatMap { $0.onlyLook ? $0 : nil }
+            var matte: MTLTexture?
+            if let id = layer.matte, let f = request.sourceFrame(byTrackID: id) {
+                let (ref, t) = try source.make(f, plane: 0, .r16Unorm)
+                keep += [ref, f]
+                matte = t
+            }
+            let cutLook = matte != nil && clip.cutout?.onlyLook == true
             var extra = ExtraUniform(place: inverse)
             extra.flags.x = layer.isLayered ? 1 : 0
             extra.flags.y = Float(place.opacity)
@@ -281,11 +328,12 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
             extra.flags.w = clip.look.lut?.fromLog == true ? 1 : 0
             if let key = clip.chroma { extra.set(key) }
             if let mask = clip.mask, !mask.onlyLook { extra.set(mask, canvas: canvas) }
+            if matte != nil, let cut = clip.cutout, !cut.onlyLook { extra.set(cut, layer) }
 
             func image(_ frame: CVPixelBuffer, _ x: ExtraUniform, plain: Bool = false, into t: MTLTexture) throws {
-                try shade(frame, kind: layer.kind, recipe: plain ? layer.plainRecipe : layer.recipe, matrix: matrix, extra: x,
+                try shade(frame, photo: layer.photo, kind: layer.kind, recipe: plain ? layer.plainRecipe : layer.recipe, matrix: matrix, extra: x,
                           curves: plain ? nil : layer.curves, lut: plain ? nil : layer.lut, local: local, length: layer.length,
-                          glowing: !plain && layer.needsGlow, into: t)
+                          glowing: !plain && layer.needsGlow, overlay: layer.isOverlay ? Float(max(place.scale, 0.01)) : nil, matte: matte, into: t)
             }
             /// La imagen con su estela, si la tiene.
             func trailed(_ x: ExtraUniform, plain: Bool = false, into t: MTLTexture) throws {
@@ -310,12 +358,13 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
             guard layer.isLayered else { return try trailed(extra, into: target) }
             var top = try texture(w, h)
             var keepAlpha: Float = 1, opaque: Float = 0
-            if let lookMask {
+            if lookMask != nil || cutLook {
                 // Fuera de la máscara, la imagen natural; dentro, con todos sus efectos.
                 let styled = try texture(w, h), base = top
                 try image(frame, extra, plain: true, into: base)
                 var only = extra
-                only.set(lookMask, canvas: canvas)
+                if let lookMask { only.set(lookMask, canvas: canvas) }
+                if cutLook, let cut = clip.cutout { only.set(cut, layer) }
                 only.flags.x = 2
                 try trailed(only, into: styled)
                 top = try texture(w, h)
@@ -323,6 +372,8 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
             } else {
                 try trailed(extra, into: top)
             }
+
+            if layer.isOverlay { return try gpu.run("lay", cmd, [top, target], size: (w, h)) }
 
             var back = try black()
             switch clip.backdrop.kind {
@@ -338,7 +389,7 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
                 let small = try texture(w4, h4)
                 var x = ExtraUniform()
                 (x.lutMax.w, x.flags.w) = (extra.lutMax.w, extra.flags.w)
-                try shade(frame, kind: layer.kind, recipe: recipe, matrix: layer.canvasToSource(at: local, place: .identity, fill: true),
+                try shade(frame, photo: layer.photo, kind: layer.kind, recipe: recipe, matrix: layer.canvasToSource(at: local, place: .identity, fill: true),
                           extra: x, curves: layer.curves, lut: layer.lut, local: local, length: layer.length, glowing: false, into: small)
                 back = try texture(w4, h4)
                 let blur = MPSImageGaussianBlur(device: device, sigma: Float(min(w4, h4)) / 22)
@@ -348,7 +399,7 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
                 guard let v = layer.behind, let f = request.sourceFrame(byTrackID: v.trackID) else { break }
                 back = try texture(w, h)
                 let m = LayerSpec.fit(v.mediaSize, canvas, fill: true).concatenating(v.orientedToSource)
-                try shade(f, kind: v.kind, recipe: [Float](repeating: 0, count: FX.allCases.count), matrix: m, extra: ExtraUniform(),
+                try shade(f, photo: v.photo, kind: v.kind, recipe: [Float](repeating: 0, count: FX.allCases.count), matrix: m, extra: ExtraUniform(),
                           curves: nil, lut: nil, local: local, length: layer.length, glowing: false, into: back)
             }
             try gpu.run("over", cmd, [top, back, target], size: (w, h)) { $0.setBytes(&opaque, length: 4, index: 0) }
@@ -373,14 +424,19 @@ public final class LookCompositor: NSObject, AVVideoCompositing, @unchecked Send
                 $0.setBytes(&size, length: 16, index: 1)
             }
         }
+        for layer in ins.overlays where now >= layer.start && now < layer.start + layer.length {
+            try draw(layer, at: now, into: out, scale: scale)
+        }
         for spec in ins.titles {
-            guard let state = spec.state(at: now, canvas: canvas) else { continue }
+            guard let state = spec.state(at: now) else { continue }
             var place = state.place, info = SIMD4(state.alpha, scale.x, scale.y, 0)
-            try gpu.run("title", cmd, [spec.image.texture, out], size: (w, h)) {
+            try gpu.run("title", cmd, [state.image.texture, out], size: (w, h)) {
                 $0.setBytes(&place, length: 16, index: 0)
                 $0.setBytes(&info, length: 16, index: 1)
             }
         }
+
+        if shrink { MPSImageLanczosScale(device: device).encode(commandBuffer: cmd, sourceTexture: out, destinationTexture: screen) }
 
         for (key, value) in [
             (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),

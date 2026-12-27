@@ -92,6 +92,10 @@ struct InspectorView: View {
                 .help("Quality of the exported file")
             }
             .labelsHidden()
+            Picker("Resolution", selection: $editor.exportSize) {
+                ForEach(ExportSize.allCases) { Text(name($0)).tag($0) }
+            }
+            .help("Size of the exported file")
             Button(action: editor.export) { Text("Export…").frame(maxWidth: .infinity) }
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(editor.project.clips.isEmpty || editor.busy)
@@ -99,10 +103,29 @@ struct InspectorView: View {
     }
 }
 
+extension InspectorView {
+    private func name(_ size: ExportSize) -> String {
+        guard let canvas = Render.canvasSize(editor.project, editor.library) else { return size.name }
+        let s = size.size(canvas)
+        return "\(size.name) (\(Int(s.width))×\(Int(s.height)))"
+    }
+}
+
 struct ClipInspector: View {
     @Bindable var editor: Editor
     let clip: TimelineClip
     @State private var category = EffectCategory.cine
+
+    private var isLayer: Bool { editor.project.overlay(clip.id) != nil }
+    private var isPhoto: Bool { editor.library.media[clip.mediaID]?.isPhoto == true }
+    /// Un clip no tiene pestaña de capa ni una capa, de transición: se muestra la otra.
+    private var shownTab: InspectorTab {
+        switch editor.tab {
+        case .transition where isLayer: .layer
+        case .layer where !isLayer: .transition
+        default: editor.tab
+        }
+    }
 
     private func change(_ key: String? = nil, _ body: @escaping (inout TimelineClip) -> Void) {
         editor.edit(key.map { "\(clip.id)/\($0)" }) { $0.update(clip.id, body) }
@@ -116,8 +139,8 @@ struct ClipInspector: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(InspectorTab.allCases) { tab in
-                let on = editor.tab == tab
+            ForEach(InspectorTab.allCases.filter { $0 != (isLayer ? .transition : .layer) }) { tab in
+                let on = shownTab == tab
                 Button { editor.tab = tab } label: {
                     VStack(spacing: 3) {
                         Image(systemName: tab.symbol).font(.system(size: 15)).frame(height: 18)
@@ -133,7 +156,7 @@ struct ClipInspector: View {
         }
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                switch editor.tab {
+                switch shownTab {
                 case .effects: effects
                 case .color:
                     adjust
@@ -144,10 +167,14 @@ struct ClipInspector: View {
                     Divider()
                     lookButtons
                 case .motion: MotionSection(editor: editor, clip: clip)
-                case .cutout: CutoutSection(editor: editor, clip: clip)
+                case .cutout:
+                    SubjectSection(editor: editor, clip: clip)
+                    Divider()
+                    CutoutSection(editor: editor, clip: clip)
                 case .speed: speed
                 case .audio: AudioSection(editor: editor, clip: clip)
                 case .transition: transition
+                case .layer: LayerSection(editor: editor, clip: clip)
                 }
             }
             .padding(.trailing, 8)
@@ -216,10 +243,10 @@ struct ClipInspector: View {
 
     @ViewBuilder private var speed: some View {
         if let hold = clip.hold {
-            Text("Freeze Frame").font(.headline)
+            Text(isPhoto ? "Photo" : "Freeze Frame").font(.headline)
             ValueSlider(title: "Duration", value: Binding { Double(hold) / Double(ticksPerSecond) } set: { v in
                 change("hold") { $0.hold = Ticks(v * Double(ticksPerSecond)) }
-            }, range: 0.1...10, text: seconds, done: editor.endGesture)
+            }, range: 0.1...max(isPhoto ? 30 : 10, Double(hold) / Double(ticksPerSecond)), text: seconds, done: editor.endGesture)
         } else { moving }
     }
 
@@ -247,8 +274,10 @@ struct ClipInspector: View {
             Button { editor.reverse(clip) } label: {
                 Label(editor.project.isReversed(clip) ? "Play Forward" : "Reverse", systemImage: "backward.fill").frame(maxWidth: .infinity)
             }
-            Button(action: editor.freezeFrame) { Label("Freeze Frame", systemImage: "snowflake").frame(maxWidth: .infinity) }
-                .help("Holds the picture at the playhead (⌥⌘F)")
+            if !isLayer {
+                Button(action: editor.freezeFrame) { Label("Freeze Frame", systemImage: "snowflake").frame(maxWidth: .infinity) }
+                    .help("Holds the picture at the playhead (⌥⌘F)")
+            }
         }
     }
 
@@ -311,13 +340,23 @@ struct TitleInspector: View {
         ValueSlider(title: name, value: Binding { title[keyPath: path] } set: { v in change("\(path)") { $0[keyPath: path] = v } },
                     range: range, text: percent, done: editor.endGesture)
     }
+    private func color(_ name: String, _ path: WritableKeyPath<Title, RGB>) -> some View {
+        ColorPicker(name, selection: Binding { title[keyPath: path].color } set: { v in
+            if let c = RGB(v) { change("\(path)") { $0[keyPath: path] = c } }
+        }, supportsOpacity: false)
+    }
 
     var body: some View {
-        Text("Text").font(.headline)
+        Text(title.isCaption ? "Caption" : "Text").font(.headline)
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 TextField("Type here", text: Binding { title.text } set: { v in change("text") { $0.text = v } }, axis: .vertical)
                     .textFieldStyle(.roundedBorder).lineLimit(2...5)
+                if title.isCaption {
+                    Text("Style for All Captions").font(.headline)
+                    CaptionStyleGrid { $0.matches(title) } pick: { style in editor.edit { $0.applyCaptionStyle(style) } }
+                    Text("This Caption").font(.headline)
+                }
                 LazyVGrid(columns: columns, spacing: 6) {
                     ForEach(TitleStyle.allCases) { style in
                         Tile(name: style.name, selected: title.style == style) {
@@ -326,37 +365,30 @@ struct TitleInspector: View {
                                 if style == .subtitle { $0.y = 0.86 }
                                 if style == .neon && $0.color == RGB(1, 1, 1) { $0.color = RGB(0.15, 0.95, 0.85) }
                             }
-                        } content: { Text("Aa").font(sample(style)) }
+                        } content: { Text("Aa").font(style.sample()) }
                     }
                 }
                 Picker("Animation", selection: Binding { title.animation } set: { v in change { $0.animation = v } }) {
                     ForEach(TitleAnimation.allCases) { Text($0.name).tag($0) }
                 }
-                ColorPicker("Color", selection: Binding {
-                    Color(.sRGB, red: title.color.r, green: title.color.g, blue: title.color.b)
-                } set: { v in
-                    guard let c = NSColor(v).usingColorSpace(.sRGB) else { return }
-                    change("color") { $0.color = RGB(c.redComponent, c.greenComponent, c.blueComponent) }
-                }, supportsOpacity: false)
+                Picker("Word by word", selection: Binding { title.effect } set: { v in change { $0.effect = v } }) {
+                    ForEach(WordEffect.allCases) { Text($0.name).tag($0) }
+                }
+                .help("Highlights each word as it's spoken")
+                color("Color", \.color)
+                if title.effect == .color || title.effect == .box || title.effect == .fill { color("Highlight", \.accent) }
                 slider("Size", \.size, 0.3...3)
                 slider("Horizontal", \.x, 0...1)
                 slider("Vertical", \.y, 0...1)
+                if title.isCaption {
+                    Button("Make All Captions Look Like This") { editor.edit { $0.matchCaptions(to: title) } }
+                }
+                Divider()
+                FollowSection(editor: editor, id: title.id, follow: title.follow)
+                Divider()
                 Button("Delete Text", role: .destructive, action: editor.deleteSelection)
             }
             .padding(.trailing, 8)
-        }
-    }
-
-    private func sample(_ style: TitleStyle) -> Font {
-        switch style {
-        case .clean: .system(size: 24, weight: .semibold)
-        case .cinema: .system(size: 20, weight: .light)
-        case .impact: .system(size: 28, weight: .black)
-        case .subtitle: .system(size: 16, weight: .medium)
-        case .neon: .custom("AvenirNext-Bold", size: 24)
-        case .elegant: .custom("Didot-Italic", size: 26)
-        case .typewriter: .custom("AmericanTypewriter", size: 22)
-        case .retro: .custom("Futura-CondensedExtraBold", size: 28)
         }
     }
 }
@@ -366,6 +398,7 @@ struct MusicInspector: View {
     let song: MusicClip
     @State private var pace = BeatPace.bar
     @State private var zoom = true
+    private var kind: String { song.isSong ? "Song" : song.role == .voice ? "Voice" : "Sound Effect" }
 
     private func change(_ key: String, _ body: @escaping (inout MusicClip) -> Void) {
         editor.edit("\(song.id)/\(key)") { $0.updateMusic(song.id, body) }
@@ -377,12 +410,14 @@ struct MusicInspector: View {
     }
 
     var body: some View {
-        Text("Music").font(.headline)
+        Text(song.isSong ? "Music" : kind).font(.headline)
         Text(song.file.name).foregroundStyle(.secondary).lineLimit(2)
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                beat
-                Divider()
+                if song.isSong {
+                    beat
+                    Divider()
+                }
                 sound
             }
             .padding(.trailing, 8)
@@ -425,14 +460,16 @@ struct MusicInspector: View {
                     range: 0...1, text: percent, done: editor.endGesture)
         fade("Fade In", \.fadeIn)
         fade("Fade Out", \.fadeOut)
-        Toggle("Lower when someone speaks", isOn: Binding { (song.duck ?? 0) > 0 } set: { v in change("duck") { $0.duck = v ? 0.75 : nil } })
-        if let duck = song.duck {
+        if song.isSong {
+            Toggle("Lower when someone speaks", isOn: Binding { (song.duck ?? 0) > 0 } set: { v in change("duck") { $0.duck = v ? 0.75 : nil } })
+        }
+        if song.isSong, let duck = song.duck {
             ValueSlider(title: "Lower By", value: Binding { Double(duck) } set: { v in change("duck") { $0.duck = Float(v) } },
                         range: 0.1...1, text: percent, done: editor.endGesture)
         }
         Button("Mute All Video Clips") {
-            editor.edit { p in for clip in p.clips { p.update(clip.id) { $0.volume = 0 } } }
+            editor.edit { p in for clip in p.allClips { p.update(clip.id) { $0.volume = 0 } } }
         }
-        Button("Delete Song", role: .destructive, action: editor.deleteSelection)
+        Button("Delete \(kind)", role: .destructive, action: editor.deleteSelection)
     }
 }

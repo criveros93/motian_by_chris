@@ -1,5 +1,6 @@
 import MotianCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TimelineView: View {
     @Bindable var editor: Editor
@@ -11,6 +12,10 @@ struct TimelineView: View {
     private let rulerHeight: CGFloat = 22
     private let titleHeight: CGFloat = 24
     private let musicHeight: CGFloat = 36
+    private let layerHeight: CGFloat = 34
+    private let gap: CGFloat = 5
+    @State private var showStickers = false
+    @State private var showSounds = false
 
     private var shown: Project { draft ?? editor.project }
     private func x(_ t: Ticks) -> CGFloat { CGFloat(t) / CGFloat(ticksPerSecond) * zoom }
@@ -19,39 +24,60 @@ struct TimelineView: View {
     var body: some View {
         GeometryReader { geo in
             let project = shown, layout = project.layout(), total = layout.last?.end ?? 0
-            let end = max(total, project.titles.map { $0.at + $0.duration }.max() ?? 0,
+            let layers = project.overlayLayout(), layerRows = project.overlayRows()
+            let titleRows = stackedRows(project.titles.map { $0.at..<($0.at + $0.duration) })
+            let musicRows = stackedRows(project.music.map { $0.at..<($0.at + $0.duration) })
+            let above = (titleRows.max() ?? 0) + 1, middle = (layerRows.max() ?? -1) + 1, below = (musicRows.max() ?? 0) + 1
+            let clipsTop = rulerHeight + gap + CGFloat(above) * (titleHeight + gap) + CGFloat(middle) * (layerHeight + gap)
+            let height = clipsTop + clipHeight + CGFloat(below) * (musicHeight + gap)
+            let end = max(total, layers.map(\.end).max() ?? 0, project.titles.map { $0.at + $0.duration }.max() ?? 0,
                           project.music.map { $0.at + $0.duration }.max() ?? 0)
             let width = max(x(end) + 200, geo.size.width - 24)
             VStack(spacing: 0) {
                 toolbar(width: geo.size.width)
                 Divider()
-                ScrollView(.horizontal) {
+                ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
-                        VStack(alignment: .leading, spacing: 5) {
+                        VStack(alignment: .leading, spacing: gap) {
                             ruler(width: width)
-                            lane(width: width, height: titleHeight) {
-                                ForEach(project.titles) { title in titleView(title) }
+                            // Lo que queda más arriba en la pantalla se ve delante.
+                            ForEach((0..<above).reversed(), id: \.self) { row in
+                                lane(width: width, height: titleHeight) {
+                                    ForEach(zip(project.titles, titleRows).filter { $0.1 == row }.map(\.0)) { titleView($0) }
+                                }
+                            }
+                            ForEach((0..<middle).reversed(), id: \.self) { row in
+                                lane(width: width, height: layerHeight) {
+                                    ForEach(zip(layers, layerRows).filter { $0.1 == row }.map(\.0), id: \.clip.id) { layerView($0) }
+                                }
                             }
                             ZStack(alignment: .topLeading) {
                                 clips(layout)
                                 ForEach(layout.dropFirst(), id: \.clip.id) { marker($0) }
                             }
                             .frame(height: clipHeight, alignment: .topLeading)
-                            lane(width: width, height: musicHeight) {
-                                ForEach(project.music) { song in musicView(song, total: total) }
+                            ForEach(0..<below, id: \.self) { row in
+                                lane(width: width, height: musicHeight) {
+                                    ForEach(zip(project.music, musicRows).filter { $0.1 == row }.map(\.0)) { musicView($0, total: total) }
+                                }
                             }
                         }
-                        if !layout.isEmpty { playhead }
+                        if !layout.isEmpty { Playhead(editor: editor, zoom: zoom, height: height) }
                     }
                     .padding(.horizontal, 12)
-                    .frame(maxHeight: .infinity, alignment: .top)
+                    .padding(.bottom, 12)
+                    .frame(minHeight: max(0, geo.size.height - 48), alignment: .top)
                     .contentShape(Rectangle())
                     .dropDestination(for: URL.self) { urls, point in
                         guard !editor.busy else { return false }
                         let index = dropIndex(point.x - 12)
+                        // Soltar por encima de los clips lo pone como capa.
+                        let onTop = !layout.isEmpty && point.y > rulerHeight && point.y < clipsTop, at = ticks(max(0, point.x - 12))
                         if let url = urls.first, url.scheme == "motian-media" {
                             guard let id = UUID(uuidString: url.host() ?? "") else { return false }
-                            editor.addToTimeline(id, at: index)
+                            if onTop { editor.addLayer(id, at: at) } else { editor.addToTimeline(id, at: index) }
+                        } else if onTop, urls.allSatisfy(isPicture) {
+                            editor.importMedia(urls, asLayer: true, at: at)
                         } else { editor.open(urls.filter(\.isFileURL), at: index) }
                         return true
                     }
@@ -83,8 +109,23 @@ struct TimelineView: View {
                     .help("Add Text at Playhead (⌘T)")
             }
             .disabled(editor.project.clips.isEmpty)
+            Group {
+                Button { editor.chooseLayer() } label: { Label("Layer", systemImage: "square.stack.3d.up") }
+                    .help("Put a Photo or Video on Top (⇧⌘L)")
+                Button { showStickers = true } label: { Label("Sticker", systemImage: "face.smiling") }
+                    .help("Add a Sticker at Playhead").popover(isPresented: $showStickers) { StickerPicker(editor: editor) }
+            }
+            .disabled(editor.project.clips.isEmpty)
+            Divider().frame(height: 18)
             Button { editor.chooseMusic() } label: { Label("Music", systemImage: "music.note") }
                 .help("Add Music (⇧⌘M)")
+            Group {
+                Button { showSounds = true } label: { Label("Sounds", systemImage: "speaker.wave.2") }
+                    .help("Add a Sound Effect at Playhead").popover(isPresented: $showSounds) { SoundPicker(editor: editor) }
+                Button { editor.toggleRecording() } label: { Label("Record", systemImage: "mic.fill") }
+                    .help("Record Your Voice from the Playhead (⇧⌘R)")
+            }
+            .disabled(editor.project.clips.isEmpty)
             Spacer()
             Group {
                 Button { editor.step(-1) } label: { Image(systemName: "backward.frame.fill") }
@@ -95,8 +136,7 @@ struct TimelineView: View {
                 .accessibilityLabel(editor.playing ? "Pause" : "Play")
                 Button { editor.step(1) } label: { Image(systemName: "forward.frame.fill") }
                     .accessibilityLabel("Next Frame")
-                Text("\(timecode(editor.playhead)) / \(timecode(editor.project.duration))")
-                    .monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                Timecode(editor: editor)
                 Spacer()
                 Button("Fit") {
                     let s = CGFloat(editor.project.duration) / CGFloat(ticksPerSecond)
@@ -104,17 +144,13 @@ struct TimelineView: View {
                 }
                 .help("Show Entire Project")
                 Slider(value: Binding(get: { log2(zoom) }, set: { zoom = exp2($0) }), in: 1...log2(240))
-                    .frame(width: 110).accessibilityLabel("Zoom")
+                    .frame(width: 80).accessibilityLabel("Zoom")
             }
             .disabled(editor.project.clips.isEmpty)
         }
         .disabled(editor.busy)
+        .modifier(Compact(on: width < 1330))
         .padding(.horizontal, 12).padding(.vertical, 8)
-    }
-
-    private func timecode(_ t: Ticks) -> String {
-        let s = t / ticksPerSecond, f = t % ticksPerSecond / editor.project.frame
-        return String(format: "%02d:%02d:%02d", s / 60, s % 60, f)
     }
 
     private func ruler(width: CGFloat) -> some View {
@@ -137,17 +173,6 @@ struct TimelineView: View {
             editor.player.pause()
             editor.seek(ticks($0.location.x))
         })
-    }
-
-    private var playhead: some View {
-        VStack(spacing: 0) {
-            Image(systemName: "arrowtriangle.down.fill").font(.system(size: 10))
-            Rectangle().frame(width: 2)
-        }
-        .foregroundStyle(.white)
-        .frame(width: 12, height: rulerHeight + titleHeight + clipHeight + musicHeight + 15)
-        .offset(x: x(editor.playhead) - 6)
-        .allowsHitTesting(false)
     }
 
     // MARK: Clips
@@ -193,12 +218,12 @@ struct TimelineView: View {
         let width = max(x(placed.length), 2)
         let selected = editor.selection == clip.id
         let ref = editor.project.media.first { $0.id == clip.mediaID }
-        let speed = clip.isFrozen ? "  Freeze" : clip.ramp != nil ? "  Ramp" : clip.speed == 1 ? "" : String(format: "  %g×", (clip.speed * 100).rounded() / 100)
+        let speed = ref?.isPhoto == true ? "" : clip.isFrozen ? "  Freeze" : clip.ramp != nil ? "  Ramp" : clip.speed == 1 ? "" : String(format: "  %g×", (clip.speed * 100).rounded() / 100)
         let back = ref?.origin != nil ? "◀ " : ""
         // Una copia en reversa se muestra con el nombre de su original.
         let name = (ref?.origin).flatMap { o in editor.project.media.first { $0.id == o.mediaID }?.name } ?? ref?.name ?? ""
         return ZStack(alignment: .topLeading) {
-            filmstrip(placed, total: ref?.duration ?? 1, width: width)
+            filmstrip(placed, total: ref?.duration ?? 1, width: width, height: clipHeight)
             Text(back + name + speed).font(.caption2).lineLimit(1)
                 .padding(.horizontal, 5).padding(.vertical, 2)
                 .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
@@ -250,23 +275,39 @@ struct TimelineView: View {
             : key.t >= p.clip.start && key.t <= p.clip.start + p.clip.duration
     }
 
-    private func filmstrip(_ placed: Placed, total: Ticks, width: CGFloat) -> some View {
+    private func filmstrip(_ placed: Placed, total: Ticks, width: CGFloat, height: CGFloat) -> some View {
         let clip = placed.clip, images = editor.strips[clip.mediaID] ?? []
         let ratio = images.first.map { CGFloat($0.width) / CGFloat($0.height) } ?? 1
-        let tile = max(clipHeight * ratio, 20)
+        let tile = max(height * ratio, 20)
         return LazyHStack(spacing: 0) {
             if !images.isEmpty {
                 ForEach(0..<Int(ceil(width / tile)), id: \.self) { i in
                     let t = Double(clip.start + placed.map.source(at: ticks((CGFloat(i) + 0.5) * tile)))
                     let n = min(max(Int(t / Double(total) * Double(images.count)), 0), images.count - 1)
-                    Image(decorative: images[n], scale: 1).resizable().frame(width: tile, height: clipHeight)
+                    Image(decorative: images[n], scale: 1).resizable().frame(width: tile, height: height)
                 }
             }
         }
-        .frame(width: width, height: clipHeight, alignment: .leading)
+        .frame(width: width, height: height, alignment: .leading)
     }
 
-    // MARK: Textos y música
+    // MARK: Capas, textos y sonidos
+
+    private func layerView(_ placed: Placed) -> some View {
+        let clip = placed.clip, ref = editor.project.media.first { $0.id == clip.mediaID }
+        let name = (ref?.origin).flatMap { o in editor.project.media.first { $0.id == o.mediaID }?.name } ?? ref?.name ?? ""
+        let sticker = ref?.isSticker == true
+        return laneItem(clip.id, at: placed.start, duration: placed.length, height: layerHeight, color: .teal) {
+            ZStack(alignment: .leading) {
+                filmstrip(placed, total: ref?.duration ?? 1, width: max(x(placed.length), 4), height: layerHeight)
+                Label(sticker ? "Sticker" : name, systemImage: sticker ? "face.smiling" : ref?.isPhoto == true ? "photo" : "film").font(.caption2).lineLimit(1)
+                    .padding(.horizontal, 5).padding(.vertical, 2).background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(.leading, 12)
+            }
+        } move: { p, d in p.moveOverlay(clip.id, by: d) } trim: { p, leading, d in
+            p.trim(clip.id, startBy: leading ? d : 0, endBy: leading ? 0 : d)
+        }
+    }
 
     private func lane<C: View>(width: CGFloat, height: CGFloat, @ViewBuilder _ content: () -> C) -> some View {
         ZStack(alignment: .topLeading) {
@@ -283,16 +324,12 @@ struct TimelineView: View {
         } move: { p, d in
             p.updateTitle(title.id) { $0.at += d }
         } trim: { p, leading, d in
-            let frame = p.frame
-            p.updateTitle(title.id) { t in
-                let d = leading ? min(max(d, -t.at), t.duration - frame) : d
-                if leading { t.at += d; t.duration -= d } else { t.duration += d }
-            }
+            p.trimTitle(title.id, startBy: leading ? d : 0, endBy: leading ? 0 : d)
         }
     }
 
     private func musicView(_ song: MusicClip, total: Ticks) -> some View {
-        laneItem(song.id, at: song.at, duration: song.duration, height: musicHeight, color: .purple) {
+        laneItem(song.id, at: song.at, duration: song.duration, height: musicHeight, color: song.isSong ? .purple : song.role == .voice ? .pink : .blue) {
             ZStack(alignment: .topLeading) {
                 waveform(song)
                 beatMarks(song)
@@ -301,7 +338,7 @@ struct TimelineView: View {
                     let visible = x(max(0, total - song.at))
                     Color.black.opacity(0.55).frame(width: max(0, x(song.duration) - visible)).offset(x: visible)
                 }
-                Label(song.file.name, systemImage: "music.note").font(.caption2).lineLimit(1)
+                Label(song.role == .voice ? "Voice" : song.file.name, systemImage: song.isSong ? "music.note" : song.role == .voice ? "mic.fill" : "speaker.wave.2.fill").font(.caption2).lineLimit(1)
                     .padding(.horizontal, 5).background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 4))
                     .padding(.leading, 12).padding(.top, 15)
             }
@@ -382,7 +419,10 @@ struct TimelineView: View {
                 RoundedRectangle(cornerRadius: 5).strokeBorder(selected ? .white : color, lineWidth: selected ? 2 : 1)
             }
             .contentShape(Rectangle())
-            .onTapGesture { editor.selection = id }
+            .onTapGesture {
+                editor.selection = id
+                if editor.project.overlay(id) != nil { editor.tab = editor.tab == .transition ? .layer : editor.tab; editor.showSelection() }
+            }
             .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
                 .onChanged { trim(id, at: at, $0.translation.width, false, move) }
                 .onEnded { trim(id, at: at, $0.translation.width, true, move) })
@@ -394,6 +434,15 @@ struct TimelineView: View {
     }
 
     @ViewBuilder private func itemMenu(_ id: UUID) -> some View {
+        if editor.project.overlay(id) != nil {
+            Button("Bring Forward") { editor.edit { $0.reorderOverlay(id, forward: true) } }
+            Button("Send Backward") { editor.edit { $0.reorderOverlay(id, forward: false) } }
+            Button("Move to Main Video") { editor.edit { $0.lower(id) } }
+            Divider()
+        } else if editor.project.index(id) != nil {
+            Button("Move to a Layer on Top") { editor.selection = id; editor.liftToLayer(id) }.disabled(editor.project.clips.count < 2)
+            Divider()
+        }
         Button("Duplicate") { editor.selection = id; editor.duplicateSelection() }
         Button("Delete") { editor.selection = id; editor.deleteSelection() }
     }
@@ -422,13 +471,17 @@ struct TimelineView: View {
         }
     }
 
+    private func isPicture(_ url: URL) -> Bool {
+        UTType(filenameExtension: url.pathExtension).map { $0.conforms(to: .image) || $0.conforms(to: .movie) } == true
+    }
+
     private func realEdge(_ id: UUID, matching edge: Ticks) -> Ticks {
         guard let shown = draft, let now = span(id, in: shown), let real = span(id, in: editor.project) else { return edge }
         return edge == now.lowerBound ? real.lowerBound : real.upperBound
     }
 
     private func span(_ id: UUID, in p: Project) -> ClosedRange<Ticks>? {
-        if let c = p.layout().first(where: { $0.clip.id == id }) { return c.start...c.end }
+        if let c = p.placed(id) { return c.start...c.end }
         if let t = p.titles.first(where: { $0.id == id }) { return t.at...(t.at + t.duration) }
         if let m = p.music.first(where: { $0.id == id }) { return m.at...(m.at + m.duration) }
         return nil
@@ -436,6 +489,37 @@ struct TimelineView: View {
 
     private func dropIndex(_ position: CGFloat, ignoring id: UUID? = nil) -> Int {
         editor.project.layout().count { $0.clip.id != id && x($0.start + $0.length / 2) < position }
+    }
+}
+
+/// Aparte, para que al reproducir no se vuelva a dibujar toda la línea de tiempo.
+private struct Playhead: View {
+    let editor: Editor
+    let zoom: CGFloat
+    let height: CGFloat
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Image(systemName: "arrowtriangle.down.fill").font(.system(size: 10))
+            Rectangle().frame(width: 2)
+        }
+        .foregroundStyle(.white)
+        .frame(width: 12, height: height)
+        .offset(x: CGFloat(editor.playhead) / CGFloat(ticksPerSecond) * zoom - 6)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct Timecode: View {
+    let editor: Editor
+
+    var body: some View {
+        Text("\(text(editor.playhead)) / \(text(editor.project.duration))").monospacedDigit().foregroundStyle(.secondary).fixedSize()
+    }
+
+    private func text(_ t: Ticks) -> String {
+        let s = t / ticksPerSecond, f = t % ticksPerSecond / editor.project.frame
+        return String(format: "%02d:%02d:%02d", s / 60, s % 60, f)
     }
 }
 
@@ -462,5 +546,13 @@ private struct Handles: ViewModifier {
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { action(leading, $0.translation.width, false) }
                 .onEnded { action(leading, $0.translation.width, true) })
+    }
+}
+
+/// En ventanas angostas los botones muestran solo su símbolo.
+private struct Compact: ViewModifier {
+    let on: Bool
+    func body(content: Content) -> some View {
+        if on { content.labelStyle(.iconOnly) } else { content.labelStyle(.titleAndIcon) }
     }
 }

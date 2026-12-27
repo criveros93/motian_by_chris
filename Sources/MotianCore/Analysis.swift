@@ -212,7 +212,7 @@ public enum Beats {
         // Se abre de nuevo: al releer un mismo AVAsset, un MP3 sale algo distinto cada vez y movía algunos pulsos.
         let asset = AVURLAsset(url: song.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return Rhythm() }
-        return try await Task.detached(priority: .userInitiated) { analyze(try readMono(asset, track, rate: rate)) }.value
+        return try await onOwnThread { _ in analyze(try readMono(asset, track, rate: rate)) }
     }
 
     /// Pulsos regulares; vacío si no hay un ritmo claro.
@@ -320,7 +320,7 @@ public enum Silence {
     /// Tramos con sonido claro del audio de un video, en tiempo del original.
     public static func speech(in media: Media, from start: Ticks, length: Ticks) async throws -> [Range<Ticks>] {
         guard let audio = media.audio else { return [] }
-        return try await Task.detached(priority: .userInitiated) {
+        return try await onOwnThread { _ in
             let rate = 8000
             let all = try readMono(media.asset, audio.track, rate: rate)
             let shift = (media.videoStart - audio.range.start).ticks      // el audio puede empezar antes o después
@@ -331,7 +331,7 @@ public enum Silence {
             return loud(Array(all[a..<b]), rate: rate).map { r in
                 (start + max(0, r.lowerBound + lead))..<(start + min(length, r.upperBound + lead))
             }.filter { !$0.isEmpty }
-        }.value
+        }
     }
 
     static func loud(_ audio: [Float], rate: Int) -> [Range<Ticks>] {

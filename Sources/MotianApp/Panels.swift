@@ -39,12 +39,12 @@ struct LibraryView: View {
                 Button("Import…", action: editor.chooseMedia).disabled(editor.busy)
             }
             if editor.project.media.isEmpty {
-                Text("Import your videos and drag them to the timeline.")
+                Text("Import your videos and photos, and drag them to the timeline.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             ScrollView {
                 LazyVStack(spacing: 8) {
-                    ForEach(editor.project.media.filter { $0.origin == nil }) { ref in row(ref) }
+                    ForEach(editor.project.media.filter { $0.origin == nil && !$0.isSticker }) { ref in row(ref) }
                 }
             }
             SmartPanel(editor: editor)
@@ -65,7 +65,7 @@ struct LibraryView: View {
             .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 2) {
                 Text(ref.name).lineLimit(1).truncationMode(.middle)
-                Text(String(format: "%d:%02d", seconds / 60, seconds % 60) + " · \(m?.kind.name ?? "")")
+                Text(ref.isPhoto ? "Photo" : String(format: "%d:%02d", seconds / 60, seconds % 60) + " · \(m?.kind.name ?? "")")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
@@ -76,11 +76,31 @@ struct LibraryView: View {
         .padding(6)
         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
         .draggable(URL(string: "motian-media://\(ref.id.uuidString)")!)
-        .help(m.map { "\($0.codec) · \(Int($0.size.width))×\(Int($0.size.height)) · \(Int($0.fps.rounded())) fps" } ?? "")
+        .help(m.map { $0.isPhoto ? "\(Int($0.size.width))×\(Int($0.size.height))" : "\($0.codec) · \(Int($0.size.width))×\(Int($0.size.height)) · \(Int($0.fps.rounded())) fps" } ?? "")
         .contextMenu {
+            Button("Add to End") { editor.addToTimeline(ref.id) }
+            Button("Add as Layer at Playhead") { editor.addLayer(ref.id) }.disabled(editor.project.clips.isEmpty)
+            Divider()
             Button("Remove from Project") { editor.edit { $0.removeMedia(ref.id) } }
         }
         .disabled(editor.busy)
     }
 }
 
+
+/// Aviso de que el micrófono está grabando.
+struct RecordingBadge: View {
+    let started: Ticks
+    let editor: Editor
+
+    var body: some View {
+        let s = max(0, editor.playhead - started) / ticksPerSecond
+        HStack(spacing: 10) {
+            Circle().fill(.red).frame(width: 12, height: 12)
+            Text(String(format: "Recording %d:%02d", s / 60, s % 60)).monospacedDigit()
+            Button("Stop", action: editor.stopRecording).buttonStyle(.borderedProminent).tint(.red)
+        }
+        .padding(10).background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
+        .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}

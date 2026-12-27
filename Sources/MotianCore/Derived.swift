@@ -160,14 +160,13 @@ public enum VoiceIsolation {
         if !FileManager.default.fileExists(atPath: file.path) {
             let temp = file.deletingPathExtension().appendingPathExtension("\(UUID().uuidString).caf")
             defer { try? FileManager.default.removeItem(at: temp) }
-            let work = Task.detached(priority: .userInitiated) { try render(span, media, temp, progress) }
-            try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            try await onOwnThread { stop in try render(span, media, temp, stop, progress) }
             try FileManager.default.moveItem(at: temp, to: file)
         }
         return try await Song(url: file)
     }
 
-    private static func render(_ span: Span, _ media: Media, _ url: URL, _ progress: (Double) -> Void) throws {
+    private static func render(_ span: Span, _ media: Media, _ url: URL, _ stop: Stop, _ progress: (Double) -> Void) throws {
         let pcm = try readStereo(media, span), count = pcm.count / 2
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
         guard count > 0, let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))
@@ -202,7 +201,7 @@ public enum VoiceIsolation {
         // El filtro entrega con retraso: se descarta el principio para no perder la sincronía.
         var skip = Int((effect.auAudioUnit.latency * 48_000).rounded()), written = 0, idle = 0
         while written < count {
-            try Task.checkCancellation()
+            try stop.check()
             guard try engine.renderOffline(4096, to: out) == .success, out.frameLength > 0 else {
                 idle += 1
                 if idle > 100 { throw MotianError.message("Couldn't isolate the voice") }

@@ -81,6 +81,8 @@ struct ExtraUniform {
     var lutMin = SIMD4<Float>(), lutMax = SIMD4<Float>(1, 1, 1, 0)      // mínimo, lado; máximo, mezcla
     var flags = SIMD4<Float>(0, 1, 0, 0)        // alfa (0 opaco, 1 imagen, 2 solo máscara), opacidad, curvas, LUT sobre Log
 
+    var matte0 = SIMD4<Float>(), matte1 = SIMD4<Float>()        // píxel del original -> silueta; w: umbrales (0,0 = sin silueta, >1 = invertida)
+
     init(place: CGAffineTransform = .identity) {
         place0 = SIMD4(Float(place.a), Float(place.c), Float(place.tx), 0)
         place1 = SIMD4(Float(place.b), Float(place.d), Float(place.ty), 0)
@@ -88,6 +90,13 @@ struct ExtraUniform {
     mutating func set(_ k: ChromaKey) {
         key = SIMD4(Float(k.color.r), Float(k.color.g), Float(k.color.b), 1)
         keyTune = SIMD4(Float(k.strength), Float(k.softness), Float(k.spill), 0)
+    }
+    mutating func set(_ c: Cutout, _ layer: LayerSpec) {
+        let m = layer.orientedToSource.inverted().concatenating(CGAffineTransform(scaleX: 1 / layer.mediaSize.width, y: 1 / layer.mediaSize.height))
+        let middle = 0.5 - 0.4 * c.shift, half = 0.03 + 0.45 * c.softness
+        let low = Float(max(0.01, middle - half)), high = Float(min(0.99, middle + half))
+        matte0 = SIMD4(Float(m.a), Float(m.c), Float(m.tx), c.invert ? high : low)
+        matte1 = SIMD4(Float(m.b), Float(m.d), Float(m.ty), c.invert ? low : high)
     }
     mutating func set(_ m: Mask, canvas: CGSize) {
         let w = Float(canvas.width), h = Float(canvas.height)

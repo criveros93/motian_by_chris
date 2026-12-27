@@ -127,7 +127,7 @@ struct MovieSheet: View {
         }
         .padding(22)
         .frame(width: 680)
-        .onAppear { song = editor.project.music.first.map { URL(fileURLWithPath: $0.file.path) } }
+        .onAppear { song = editor.project.music.first(where: \.isSong).map { URL(fileURLWithPath: $0.file.path) } }
     }
 
     private func chooseSong() {
@@ -165,6 +165,7 @@ struct CaptionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var languages: [Locale] = []
     @AppStorage("captionLanguage") private var language = ""
+    @AppStorage("captionStyle") private var style = CaptionStyle.highlight
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -176,6 +177,8 @@ struct CaptionSheet: View {
                     Text(Locale(identifier: "en").localizedString(forIdentifier: l.identifier) ?? l.identifier).tag(l.identifier)
                 }
             }
+            Text("Style")
+            CaptionStyleGrid { $0 == style } pick: { style = $0 }
             if editor.hasCaptions {
                 Text("This replaces the captions you already have.").font(.callout).foregroundStyle(.secondary)
             }
@@ -184,7 +187,7 @@ struct CaptionSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Create Captions") {
                     dismiss()
-                    editor.makeCaptions(language: Locale(identifier: language))
+                    editor.makeCaptions(language: Locale(identifier: language), style: style)
                 }
                 .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                 .disabled(!languages.contains { $0.identifier == language })

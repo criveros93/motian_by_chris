@@ -16,7 +16,9 @@ It is written in Swift with SwiftUI, AVFoundation, and Metal, with no external d
 - Join, split, trim, reorder, and duplicate clips on the timeline.
 - 12 transitions, including dissolve, zoom, whip pan, flash, and burn. Pick one and the viewer plays that cut right away.
 - Text with 8 styles and animations.
+- Layers: put photos, logos, 80 stickers, or another video on top, then drag and resize them in the picture.
 - Music with waveforms, fades, and automatic lowering when someone speaks.
+- 16 built-in sound effects, plus voice recording over your video.
 - Cut to the music: Motian finds the beats, bars, and big moments of a song, then cuts your video on them or moves your existing cuts to match.
 - Undo and redo, autosave, and recovery of your work.
 
@@ -29,6 +31,8 @@ It is written in Swift with SwiftUI, AVFoundation, and Metal, with no external d
 **Motion and cutout**
 - Ready-made moves, plus keyframes for position, scale, rotation, and opacity.
 - Stabilization, and subject tracking when you change the video's shape.
+- Background removal for people, pets, and objects, with no green screen. Or keep the background and limit effects to the subject.
+- Text and layers that follow a person, pet, or object you click.
 - Green or blue screen removal, masks, and color, blurred, or video backgrounds.
 
 **Speed**
@@ -41,9 +45,10 @@ It is written in Swift with SwiftUI, AVFoundation, and Metal, with no external d
 **Smart tools**
 - **Auto Movie:** picks the best moments, cuts them to the beat of the music, and applies a style.
 - **Styles:** 8 styles that dress the whole project.
-- Auto enhance, captions, and silence removal.
+- **Captions:** 8 animated styles that highlight each word as it's spoken.
+- Auto enhance and silence removal.
 
-Captions, analysis, and voice isolation run on your Mac. macOS may download a language model the first time you create captions in that language.
+Captions, analysis, background removal, and voice isolation run on your Mac. Recording your voice asks for microphone access the first time; recordings are saved in `~/Library/Application Support/Motian/Recordings`. macOS may download a language model the first time you create captions in that language.
 
 ## Requirements
 
@@ -67,10 +72,10 @@ The script builds the app and places it at `build/Motian.app`. To keep it handy,
 
 ## Getting started
 
-1. Click **Import…** and choose your videos.
+1. Click **Import…** and choose your videos and photos.
 2. Drag them to the timeline, or use **Auto Movie** to let Motian make the first cut.
 3. Select a clip and adjust its look in the panel on the right.
-4. Click **Export…**. Next to it, you can choose HEVC (smaller file) or ProRes 422 (best quality).
+4. Click **Export…**. Next to it, you can choose HEVC (smaller file) or ProRes 422 (best quality), and the size: original, 4K, 1080p, or 720p.
 
 ### Keyboard shortcuts
 
@@ -78,10 +83,12 @@ The script builds the app and places it at `build/Motian.app`. To keep it handy,
 | --- | --- |
 | Play or pause | Space |
 | Previous / next frame | ← / → |
-| Import videos | ⌘I |
+| Import videos or photos | ⌘I |
 | Split at playhead | ⌘B |
 | Duplicate / delete | ⌘D / ⌫ |
 | Add text / music | ⌘T / ⇧⌘M |
+| Add layer | ⇧⌘L |
+| Record voice | ⇧⌘R |
 | Auto Movie | ⌥⌘A |
 | Freeze frame | ⌥⌘F |
 | Reverse | ⌥⌘R |
@@ -96,6 +103,7 @@ The script builds the app and places it at `build/Motian.app`. To keep it handy,
 | SDR (H.264, HEVC, ProRes) | Yes |
 | ProRes 422 with Apple Log | Yes |
 | HLG HDR | Yes |
+| Photos (JPEG, PNG, HEIC, and more) | Yes |
 | PQ HDR | Not yet |
 | ProRes RAW | Not yet |
 
@@ -133,5 +141,3 @@ swift run -c release MotianCLI efectos effects.jpg video.mov
 ## Roadmap
 
 - ProRes RAW and PQ HDR.
-- Photos on the timeline.
-- Background removal without a green screen.

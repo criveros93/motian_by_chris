@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import Testing
 @testable import MotianApp
@@ -14,7 +15,7 @@ import Testing
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
-    func video(_ name: String, seconds: Int = 2) async throws -> URL {
+    func video(_ name: String, seconds: Int = 2, square: Bool = false) async throws -> URL {
         let url = dir.appendingPathComponent(name)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -25,8 +26,23 @@ import Testing
         writer.startSession(atSourceTime: .zero)
         var buffer: CVPixelBuffer?
         CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_32BGRA, nil, &buffer)
+        // Negro de verdad: la memoria nueva puede traer restos de otra cosa.
+        CVPixelBufferLockBaseAddress(buffer!, [])
+        memset(CVPixelBufferGetBaseAddress(buffer!)!, 0, CVPixelBufferGetDataSize(buffer!))
+        CVPixelBufferUnlockBaseAddress(buffer!, [])
         for f in 0..<(seconds * 30) {
             while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(1)) }
+            if square {     // un cuadrado con dibujo que avanza hacia la derecha
+                buffer = nil
+                CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_32BGRA, nil, &buffer)
+                CVPixelBufferLockBaseAddress(buffer!, [])
+                let base = CVPixelBufferGetBaseAddress(buffer!)!.assumingMemoryBound(to: UInt32.self), row = CVPixelBufferGetBytesPerRow(buffer!) / 4
+                for y in 0..<180 { for x in 0..<320 {
+                    let i = x - 40 - f * 2, j = y - 60, inside = (0..<60).contains(i) && (0..<60).contains(j)
+                    base[y * row + x] = !inside ? 0xFF30_4050 : (i / 12 + j / 12) % 2 == 0 ? 0xFFFF_FFFF : 0xFFD0_2020
+                } }
+                CVPixelBufferUnlockBaseAddress(buffer!, [])
+            }
             adaptor.append(buffer!, withPresentationTime: CMTime(value: CMTimeValue(f), timescale: 30))
         }
         input.markAsFinished()
@@ -373,5 +389,130 @@ import Testing
         e.player.pause()
         e.previewTransition(e.project.clips[0].id)       // el primero no tiene unión
         #expect(e.player.rate == 0)
+    }
+
+    func photo(_ name: String) throws -> URL {
+        let url = dir.appendingPathComponent(name)
+        let c = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        c.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        c.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+        try NSBitmapImageRep(cgImage: c.makeImage()!).representation(using: .png, properties: [:])!.write(to: url)
+        return url
+    }
+
+    @Test func layersFromPhotosVideosAndStickers() async throws {
+        let e = Editor(recoveryURL: recovery)
+        e.open([try await video("a.mov", seconds: 4), try await video("b.mov")])
+        try await wait("clips") { e.project.clips.count == 2 && !e.loading }
+        let duration = e.project.duration
+        e.seek(ticksPerSecond)
+        e.importMedia([try photo("logo.png")], asLayer: true)
+        try await wait("foto") { e.project.overlays.count == 1 && !e.loading }
+        #expect(e.selectedOverlay?.at == ticksPerSecond && e.tab == .layer && e.project.duration == duration)
+        e.addSticker("🔥")
+        try await wait("sticker") { e.project.overlays.count == 2 && !e.loading }
+
+        // Arrastrar en la imagen: un solo deshacer, sin reiniciar el reproductor.
+        let before = e.project, item = e.player.currentItem, id = e.selection!
+        for v in 1...5 { e.place(x: Double(v) / 20, y: 0, size: nil) }
+        e.endGesture()
+        #expect(e.project.overlay(id)?.clip.place.x == 0.25 && e.player.currentItem === item)
+        e.place(x: nil, y: nil, size: 0.2)
+        e.endGesture()
+        #expect(e.project.overlay(id)?.clip.place.scale == 0.2 && e.project.overlay(id)?.clip.place.x == 0.25)
+        e.undo(); e.undo()
+        #expect(e.project == before)
+
+        // Cortar con la capa elegida corta la capa, no el video.
+        e.selection = id
+        e.seek(ticksPerSecond * 2)
+        e.split()
+        #expect(e.project.overlays.count == 3 && e.project.clips.count == 2)
+        e.selection = nil
+        e.split()
+        #expect(e.project.overlays.count == 3 && e.project.clips.count == 3)
+
+        // Un clip sube a capa y vuelve.
+        let clip = e.project.clips[1].id
+        e.liftToLayer(clip)
+        #expect(e.project.clips.count == 2 && e.project.overlay(clip) != nil && e.tab == .layer && e.selection == clip)
+        e.edit { $0.lower(clip) }
+        #expect(e.project.clips.count == 3 && e.project.overlay(clip) == nil)
+        e.selection = e.project.overlays[0].id
+        e.deleteSelection()
+        #expect(e.selection == nil)
+        #expect(Render.canvasSize(e.project, e.library) != nil && e.message == nil)
+    }
+
+    @Test func projectWithLayersAndSoundsReopens() async throws {
+        let e = Editor(recoveryURL: recovery)
+        e.open([try await video("a.mov", seconds: 4), try photo("foto.png")])
+        try await wait("clips") { e.project.clips.count == 2 && !e.loading }
+        #expect(e.project.duration == 8 * ticksPerSecond)      // la foto también vale como clip normal
+        e.addSticker("⭐️")
+        try await wait("sticker") { e.project.overlays.count == 1 && !e.loading }
+        e.add(.ding)
+        try await wait("sonido") { e.project.music.count == 1 && !e.loading }
+        e.seek(2 * ticksPerSecond)
+        e.add(.ding)
+        try await wait("otra vez") { e.project.music.count == 2 && !e.loading }
+        #expect(e.project.music.allSatisfy { $0.role == .effect } && e.project.music[0].file.id == e.project.music[1].file.id)
+        #expect(e.project.music[1].at == 2 * ticksPerSecond && e.beatTimes.isEmpty)
+
+        let file = dir.appendingPathComponent("p.motian")
+        try e.project.save(to: file)
+        // Lo que crea la app se rehace si falta.
+        let sticker = e.project.media.first { $0.isSticker }!.path
+        try FileManager.default.removeItem(atPath: sticker)
+        try FileManager.default.removeItem(atPath: e.project.music[0].file.path)
+        let other = Editor(recoveryURL: dir.appendingPathComponent("otro.json"))
+        other.open([file])
+        try await wait("proyecto") { !other.project.clips.isEmpty }
+        #expect(other.message == nil && other.project.overlays == e.project.overlays && other.project.music.count == 2)
+        #expect(FileManager.default.fileExists(atPath: sticker))
+    }
+
+    @Test func recordedVoiceLowersTheMusic() async throws {
+        let e = Editor(recoveryURL: recovery)
+        e.open([try await video("a.mov", seconds: 4)])
+        try await wait("clip") { !e.project.clips.isEmpty && !e.loading }
+        e.addMusic([try SoundEffect.riser.file()])
+        try await wait("canción") { e.project.music.count == 1 && !e.loading }
+        let file = try SoundEffect.boom.file()
+        e.addSound(file, role: .voice, at: ticksPerSecond, lead: 6000)
+        try await wait("voz") { e.project.music.count == 2 && !e.loading }
+        let voice = e.project.music[1]
+        // El adelanto del micrófono se recorta, para que la voz caiga donde se dijo.
+        #expect(voice.role == .voice && voice.at == ticksPerSecond && voice.start == 6000)
+        #expect(e.project.music[0].duck == 0.75 && voice.duck == nil && e.message?.contains("quieter") == true)
+        e.undo()
+        #expect(e.project.music.count == 1 && e.project.music[0].duck == nil)
+    }
+
+    @Test func textFollowsWhatWasPicked() async throws {
+        let e = Editor(recoveryURL: recovery)
+        e.open([try await video("a.mov", seconds: 2, square: true)])
+        try await wait("clip") { !e.project.clips.isEmpty && !e.loading }
+        e.seek(0)
+        e.addTitle()
+        #expect(e.playhead > 0)         // para que se vea: al primer instante aún es transparente
+        e.seek(0)
+        let id = e.project.titles[0].id
+        e.startPicking(id)
+        #expect(e.picking == id)
+        e.pick(CGPoint(x: 70.0 / 320, y: 0.5))
+        #expect(e.picking == nil)
+        try await wait("seguir") { !e.busy }
+        let follow = try #require(e.project.titles[0].follow, "\(e.message ?? "")")
+        let end = Render.shift(follow, e.project, e.library, at: ticksPerSecond * 3 / 2)
+        #expect(abs(end.x - 90.0 / 320) < 0.05 && abs(end.y) < 0.05, "\(end)")
+        e.setFollow(id) { $0?.resize = true }
+        #expect(e.project.titles[0].follow?.resize == true)
+        e.setFollow(id) { $0 = nil }
+        #expect(e.project.titles[0].follow == nil)
+        e.startPicking(id)
+        e.undo()
+        #expect(e.picking == nil)       // el proyecto cambió: se cancela la elección
     }
 }

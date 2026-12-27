@@ -29,13 +29,17 @@ public struct Media: @unchecked Sendable {
     let videoStart: CMTime
     let audio: (track: AVAssetTrack, range: CMTimeRange)?
     let orientedToSource: CGAffineTransform
+    let photo: Photo?
     public var hasAudio: Bool { audio != nil }
+    public var isPhoto: Bool { photo != nil }
 
     /// `original`: si es una copia hecha por Motian, de ella se toma el tipo de color.
     public init(url: URL, copyOf original: Media? = nil) async throws {
         self.url = url
         let name = url.lastPathComponent
-        asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        photo = MediaRef.isPhoto(url) ? try Photo(url: url) : nil
+        let file = photo == nil ? url : try await Carrier.shared.url()
+        asset = AVURLAsset(url: file, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let track = try await asset.loadTracks(withMediaType: .video).first
         else { throw MotianError.message("\(name): contains no video") }
         video = track
@@ -50,7 +54,7 @@ public struct Media: @unchecked Sendable {
         guard let format = formats.first else { throw MotianError.message("\(name): unknown format") }
 
         let ext = CMFormatDescriptionGetExtensions(format) as? [String: Any] ?? [:]
-        codec = ext["FormatName"] as? String ?? "Video"
+        codec = photo != nil ? "Photo" : ext["FormatName"] as? String ?? "Video"
         let log = ext["LogTransferFunction"] as? String
         let transfer = ext[kCMFormatDescriptionExtension_TransferFunction as String] as? String
 
@@ -73,6 +77,11 @@ public struct Media: @unchecked Sendable {
             kind = .sdr
         }
 
+        if let photo {
+            size = photo.size
+            orientedToSource = .identity
+            return
+        }
         let box = CGRect(origin: .zero, size: natural).applying(transform)
         size = box.size
         orientedToSource = transform

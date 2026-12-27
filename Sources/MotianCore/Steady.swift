@@ -97,10 +97,11 @@ public struct SteadyPath: Codable, Sendable {
             kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h])
         output.alwaysCopiesSampleData = false
         reader.add(output)
+        let steps = try await onOwnThread { stop in
         guard reader.startReading() else { throw reader.error ?? MotianError.message("Couldn't read the video") }
         var steps: [Step] = [], last: CVPixelBuffer?
         while let sample = output.copyNextSampleBuffer() {
-            try Task.checkCancellation()
+            try stop.check()
             guard let image = sample.imageBuffer else { continue }
             let t = (sample.presentationTimeStamp - media.videoStart).ticks
             var step = steps.last ?? Step(t: t, x: 0, y: 0, angle: 0)
@@ -115,6 +116,8 @@ public struct SteadyPath: Codable, Sendable {
             progress(min(1, Double(t - span.start) / Double(max(span.duration, 1))))
         }
         if reader.status == .failed { throw reader.error ?? MotianError.message("Couldn't read the video") }
+        return steps
+        }
         guard steps.count > 2 else { throw MotianError.message("This clip is too short to stabilize") }
         let path = SteadyPath(size: size, steps: steps)
         try? JSONEncoder().encode(path).write(to: file, options: .atomic)

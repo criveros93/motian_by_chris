@@ -337,6 +337,11 @@ struct CutoutSection: ClipSection {
             slider("Mask Rotation", mask.rotation, -180...180, { "\(Int($0.rounded()))°" }) { $0.mask?.rotation = $1 }
             slider("Feather", mask.feather, 0...1, percent) { $0.mask?.feather = $1 }
         }
+        // Detrás de una capa siempre está el video.
+        if editor.project.overlay(clip.id) == nil { background }
+    }
+
+    @ViewBuilder private var background: some View {
         Divider()
         SectionTitle("Background")
         Picker("Background", selection: Binding { clip.backdrop.kind } set: { kind in
@@ -422,7 +427,7 @@ struct AudioSection: ClipSection {
 
     var body: some View {
         if clip.isFrozen || editor.library.media[clip.mediaID]?.hasAudio == false {
-            Text(clip.isFrozen ? "A freeze frame has no sound." : "This clip has no sound.").foregroundStyle(.secondary)
+            Text(clip.isFrozen && editor.library.media[clip.mediaID]?.isPhoto != true ? "A freeze frame has no sound." : "This clip has no sound.").foregroundStyle(.secondary)
         } else {
             SectionTitle("Volume")
             slider("Volume", Double(clip.volume), 0...1, percent) { $0.volume = Float($1) }
@@ -444,7 +449,9 @@ struct AudioSection: ClipSection {
                 .help("Removes wind, traffic, and background noise")
             }
             slider("Voice Clarity", Double(clip.sound.voice), 0...1, percent) { $0.sound.voice = Float($1) }
-            Button("Remove Silences") { editor.removeSilences(clip) }.help("Cuts out the pauses in this clip")
+            if editor.project.overlay(clip.id) == nil {
+                Button("Remove Silences") { editor.removeSilences(clip) }.help("Cuts out the pauses in this clip")
+            }
             Divider()
             SectionTitle("Tone")
             slider("Bass", Double(clip.sound.bass), -12...12, decibels) { $0.sound.bass = Float($1) }

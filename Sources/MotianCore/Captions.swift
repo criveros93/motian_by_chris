@@ -19,8 +19,9 @@ public enum Captions {
     /// La primera vez con un idioma, macOS descarga su modelo.
     public static func transcribe(_ project: Project, library: Library, language: Locale) async throws -> [Word] {
         var spoken = project
-        spoken.music = []       // la letra de la canción no debe salir como subtítulo
-        for clip in spoken.clips { spoken.update(clip.id) { $0.volume = $0.volume == 0 ? 0 : 1 } }
+        spoken.music.removeAll { $0.role != .voice }       // la letra de la canción no debe salir como subtítulo
+        for i in spoken.music.indices { spoken.music[i].volume = 1 }
+        for clip in spoken.allClips { spoken.update(clip.id) { $0.volume = $0.volume == 0 ? 0 : 1 } }
         let render = try Render(project: spoken, library: library)
         guard try await !render.composition.loadTracks(withMediaType: .audio).isEmpty
         else { throw MotianError.message("Your clips have no audio") }
@@ -68,7 +69,7 @@ public enum Captions {
     }
 
     /// Agrupa palabras en frases cortas, que se lean cómodamente.
-    public static func titles(_ words: [Word], project: Project, vertical: Bool) -> [Title] {
+    public static func titles(_ words: [Word], project: Project, vertical: Bool, style: CaptionStyle = .classic) -> [Title] {
         let limit = vertical ? 26 : 42
         var groups: [[Word]] = []
         for word in words {
@@ -95,7 +96,62 @@ public enum Captions {
             t.animation = .none
             t.y = vertical ? 0.78 : 0.88
             t.isCaption = true
+            // Una entrada del reconocedor puede traer varias palabras.
+            t.words = g.flatMap { w in Title.wordRanges(w.text).indices.map { _ in max(0, w.start - t.at) } }
+            style.apply(to: &t)
             return t
+        }
+    }
+}
+
+/// Aspecto de los subtítulos, listo para elegir con un clic.
+public enum CaptionStyle: String, CaseIterable, Identifiable, Sendable {
+    case classic, highlight, box, karaoke, oneWord, neon, bold, soft
+    public var id: String { rawValue }
+    public var name: String {
+        switch self {
+        case .classic: "Classic"
+        case .highlight: "Highlight"
+        case .box: "Word Box"
+        case .karaoke: "Karaoke"
+        case .oneWord: "One Word"
+        case .neon: "Neon"
+        case .bold: "Bold"
+        case .soft: "Soft"
+        }
+    }
+    public var recipe: (style: TitleStyle, size: Double, color: RGB, accent: RGB, effect: WordEffect) {
+        let white = RGB(1, 1, 1), yellow = RGB(1, 0.85, 0.1), teal = RGB(0.15, 0.85, 0.78)
+        switch self {
+        case .classic: return (.subtitle, 1, white, yellow, .none)
+        case .highlight: return (.impact, 0.55, white, yellow, .color)
+        case .box: return (.clean, 0.75, white, teal, .box)
+        case .karaoke: return (.clean, 0.75, white, yellow, .fill)
+        case .oneWord: return (.impact, 1.1, white, yellow, .single)
+        case .neon: return (.neon, 0.62, RGB(0.15, 0.95, 0.85), RGB(1, 0.35, 0.8), .color)
+        case .bold: return (.impact, 0.6, yellow, white, .none)
+        case .soft: return (.elegant, 0.85, white, RGB(1, 0.72, 0.55), .fill)
+        }
+    }
+    public func apply(to t: inout Title) {
+        let r = recipe
+        (t.style, t.size, t.color, t.accent, t.effect) = (r.style, r.size, r.color, r.accent, r.effect)
+    }
+    public func matches(_ t: Title) -> Bool {
+        let r = recipe
+        return t.style == r.style && t.size == r.size && t.color == r.color && t.accent == r.accent && t.effect == r.effect
+    }
+}
+
+extension Project {
+    public mutating func applyCaptionStyle(_ style: CaptionStyle) {
+        for i in titles.indices where titles[i].isCaption { style.apply(to: &titles[i]) }
+    }
+    /// Copia el aspecto (y la altura) de un subtítulo a los demás.
+    public mutating func matchCaptions(to t: Title) {
+        for i in titles.indices where titles[i].isCaption {
+            (titles[i].style, titles[i].size, titles[i].color, titles[i].accent, titles[i].effect) = (t.style, t.size, t.color, t.accent, t.effect)
+            (titles[i].x, titles[i].y, titles[i].animation) = (t.x, t.y, t.animation)
         }
     }
 }

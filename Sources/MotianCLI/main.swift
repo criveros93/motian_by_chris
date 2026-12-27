@@ -6,6 +6,7 @@
 //   MotianCLI voz          <idioma> <video>
 //   MotianCLI herramientas <carpeta> <video> [segundo]
 //   MotianCLI rampa        <carpeta> <video> <segundo> <rampa> [mudo]
+//   MotianCLI capas        <salida.jpg> <video> <segundo> <x> <y>   (qué seguir, 0...1)
 //   MotianCLI ritmo        - <canción>...
 //   MotianCLI union        <carpeta> <canción o -> <video>...
 import AppKit
@@ -48,6 +49,73 @@ let started = Date()
 setvbuf(stdout, nil, _IONBF, 0)
 
 switch args[1] {
+case "capas":
+    let second = Ticks(Double(args[4])! * 60_000), point = CGPoint(x: Double(args[5])!, y: Double(args[6])!)
+    var (p, library) = try await build([args[3]], from: second, seconds: 4)
+    let id = p.clips[0].id, media = p.clips[0].mediaID, m = library.media[media]!, start = p.clips[0].start
+    var mark = Date()
+    let span = Span(mediaID: media, start: start, duration: p.clips[0].duration, factor: 0)
+    library.mattes[span] = try await Matte.make(span, media: m) { _ in }
+    print("silueta de 4 s:", Date().timeIntervalSince(mark), "s")
+    mark = Date()
+    let path = try await Tracker.run(m, from: start, length: p.clips[0].duration, at: start + 2 * ticksPerSecond, point: point) { _ in }
+    print("seguimiento de 4 s:", Date().timeIntervalSince(mark), "s;", path.count, "cuadros")
+    var follow = Follow(mediaID: media, points: path)
+    follow.anchor = CGPoint(x: 0.5, y: 0.5)
+    var cells: [(String, CGImage)] = []
+    func shoot(_ name: String, _ p: Project, _ t: Double) async throws {
+        cells.append((name, try await Render(project: p, library: library).frame(at: Ticks(t * 60_000))))
+    }
+    for t in [0.2, 1.3, 2.4, 3.6] {
+        var q = p
+        q.update(id) { $0.cutout = Cutout(span: span); $0.backdrop = Backdrop(kind: .color, color: RGB(0.1, 0.75, 0.7)) }
+        try await shoot("silueta \(t)", q, t)
+    }
+    for t in [0.2, 1.3, 2.4, 3.6] {
+        var q = p, title = Title(at: 0)
+        (title.text, title.duration, title.style, title.size, title.follow, title.animation) = ("HERE", 4 * ticksPerSecond, .impact, 0.6, follow, .none)
+        q.titles = [title]
+        try await shoot("sigue \(t)", q, t)
+    }
+    for style in CaptionStyle.allCases {
+        var q = p, title = Title(at: 0)
+        (title.text, title.duration, title.y, title.animation) = ("this is how it looks", 4 * ticksPerSecond, 0.78, .none)
+        style.apply(to: &title)
+        q.titles = [title]
+        try await shoot(style.name, q, 1.9)
+    }
+    var q = p
+    let sticker = try await Media(url: Sticker.file("🔥")), ref = sticker.reference()
+    q.media.append(ref)
+    library.media[ref.id] = sticker
+    let canvas = Render.canvasSize(p, library)!
+    q.addOverlay(mediaID: media, at: 0, place: LayerSpot.topRight.place(m.size, canvas: canvas))
+    q.addOverlay(mediaID: ref.id, at: 0, place: LayerSpot.bottomLeft.place(sticker.size, canvas: canvas))
+    try await shoot("capas", q, 1)
+    q = p
+    q.update(id) { $0.cutout = Cutout(span: span); $0.cutout!.onlyLook = true; $0.cutout!.invert = true; $0.look.toggle("noir") }
+    try await shoot("fondo en gris", q, 1.3)
+    try sheet(cells, columns: 6, cell: 260, to: out)
+    mark = Date()
+    q.addOverlay(mediaID: media, at: 0, place: LayerSpot.topRight.place(m.size, canvas: canvas))
+    let file = URL(fileURLWithPath: out).deletingPathExtension().appendingPathExtension("mov")
+    try? FileManager.default.removeItem(at: file)
+    try await Render(project: q, library: library).export(to: file, format: .hevc, size: .fullHD) { _ in }
+    print("exportar 4 s a 1080p:", Date().timeIntervalSince(mark), "s", try await Media(url: file).size)
+case "rastro":
+    // Ida y vuelta: se sigue un punto hasta el final, y desde ahí de regreso. Deben coincidir.
+    let (p, library) = try await build([args[3]], from: Ticks(Double(args[4])! * 60_000), seconds: 4)
+    let m = library.media[p.clips[0].mediaID]!, start = p.clips[0].start, length = p.clips[0].duration
+    for text in args.dropFirst(5) {
+        let v = text.split(separator: ",").map { Double($0)! }, point = CGPoint(x: v[0], y: v[1]), mark = Date()
+        do {
+            let there = try await Tracker.run(m, from: start, length: length, at: start, point: point) { _ in }, end = there.last!
+            let back = try await Tracker.run(m, from: start, length: end.t - start, at: end.t, point: CGPoint(x: end.x, y: end.y)) { _ in }
+            let error = hypot((back[0].x - point.x) * m.size.width, (back[0].y - point.y) * m.size.height)
+            print(text, String(format: "ida %.0f%%, vuelta %.0f%%, error %.0f px, fin (%.2f, %.2f) tamaño %.2f, %.1f s", 100 * Double(end.t - start) / Double(length),
+                               100 * Double(end.t - back[0].t) / Double(max(end.t - start, 1)), error, end.x, end.y, end.size, Date().timeIntervalSince(mark)))
+        } catch { print(text, error.localizedDescription) }
+    }
 case "efectos":
     let second = args.count > 4 ? Double(args[4])! : 1
     let (base, library) = try await build([args[3]], from: Ticks(second * 60_000), seconds: 4)

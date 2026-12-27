@@ -285,8 +285,7 @@ extension Project {
 
     /// Pasa un clip a su versión en reversa (`media`, ya generada) o de vuelta al original.
     public mutating func reverse(_ id: UUID, using media: MediaRef? = nil) {
-        guard let i = index(id) else { return }
-        var clip = clips[i]
+        guard var clip = allClips.first(where: { $0.id == id }) else { return }
         let axis: Ticks
         if let origin = self.media.first(where: { $0.id == clip.mediaID })?.origin {
             axis = origin.start + origin.duration
@@ -300,8 +299,8 @@ extension Project {
         clip.focus = clip.focus.map { $0.map { FocusPoint(t: axis - $0.t, x: $0.x, y: $0.y) }.reversed() }
         clip.ramp = clip.ramp.map { $0.map { SpeedPoint(t: axis - $0.t, v: $0.v) }.reversed() }
         if !clip.isFrozen { clip.keys = clip.keys.map { PlaceKey(t: axis - $0.t, place: $0.place, ease: $0.ease) }.reversed() }
-        (clip.smooth, clip.steady, clip.voiceOnly) = (nil, nil, nil)     // pertenecían al otro archivo
-        replaceClip(at: i, with: [clip])
+        (clip.smooth, clip.steady, clip.voiceOnly, clip.cutout) = (nil, nil, nil, nil)     // pertenecían al otro archivo
+        put(clip)
     }
 
     public func isReversed(_ clip: TimelineClip) -> Bool { media.first { $0.id == clip.mediaID }?.origin != nil }

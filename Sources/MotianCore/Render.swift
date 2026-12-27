@@ -8,6 +8,25 @@ public enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Tamaño del archivo final, medido en el lado corto.
+public enum ExportSize: Int, CaseIterable, Identifiable, Sendable {
+    case original = 0, uhd = 2160, fullHD = 1080, hd = 720
+    public var id: Int { rawValue }
+    public var name: String {
+        switch self {
+        case .original: "Original Size"
+        case .uhd: "4K"
+        case .fullHD: "1080p"
+        case .hd: "720p"
+        }
+    }
+    public func size(_ canvas: CGSize) -> CGSize {
+        guard self != .original else { return canvas }
+        let k = CGFloat(rawValue) / min(canvas.width, canvas.height)
+        return CGSize(width: (canvas.width * k / 2).rounded() * 2, height: (canvas.height * k / 2).rounded() * 2)
+    }
+}
+
 /// Los archivos ya cargados que usa un proyecto.
 public struct Library: Sendable {
     public var media: [UUID: Media]
@@ -15,11 +34,46 @@ public struct Library: Sendable {
     public var smooth: [SmoothRef: SmoothVideo]
     public var steady: [SmoothRef: SteadyPath] = [:]
     public var voices: [SmoothRef: Song] = [:]          // audio con la voz ya separada
+    public var mattes: [SmoothRef: SmoothVideo] = [:]     // silueta del sujeto
     public var speech: [UUID: [Range<Ticks>]] = [:]     // dónde se habla en cada video, para bajar la música
     public init(media: [UUID: Media] = [:], songs: [UUID: Song] = [:], smooth: [SmoothRef: SmoothVideo] = [:]) {
         self.media = media
         self.songs = songs
         self.smooth = smooth
+    }
+}
+
+/// Pistas propias de cada clip. Los principales se alternan entre dos carriles; cada fila de capas tiene el suyo.
+struct Lane {
+    let video, audio, backdrop, matte: CMPersistentTrackID
+    private let echoBase: CMPersistentTrackID, echoGap: CMPersistentTrackID
+    init(main i: Int) {
+        let n = CMPersistentTrackID(i % 2)
+        (video, audio, backdrop, matte, echoBase, echoGap) = (1 + n, 3 + n, 5 + n, 7 + n, 200 + n, 10)
+    }
+    init(row: Int) {
+        let n = 10_000 + CMPersistentTrackID(row) * 20
+        (video, audio, backdrop, matte, echoBase, echoGap) = (n, n + 1, n + 2, n + 3, n + 4, 1)
+    }
+    func echo(_ n: Int) -> CMPersistentTrackID { echoBase + CMPersistentTrackID(n) * echoGap }
+}
+
+/// Un clip o una capa, con sus pistas.
+struct Piece {
+    let placed: Placed
+    let lane: Lane
+    var next: Ticks = 0         // lo que comparte con el siguiente
+    var follow: Follow?
+}
+
+extension Project {
+    var mainPieces: [Piece] {
+        let layout = layout()
+        return layout.enumerated().map { i, p in Piece(placed: p, lane: Lane(main: i), next: i + 1 < layout.count ? layout[i + 1].overlap : 0) }
+    }
+    /// De abajo hacia arriba.
+    var overlayPieces: [Piece] {
+        zip(zip(overlays, overlayLayout()), overlayRows()).map { Piece(placed: $0.0.1, lane: Lane(row: $0.1), follow: $0.0.0.follow) }
     }
 }
 
@@ -37,7 +91,7 @@ public struct Render: @unchecked Sendable {
 
     public init(project: Project, library: Library) throws {
         let comp = AVMutableComposition()
-        let layout = project.layout()
+        let layout = project.layout(), total = layout.last?.end ?? 0
         // Los clips se alternan entre dos pistas para poder solaparse en las transiciones.
         var tracks: [CMPersistentTrackID: AVMutableCompositionTrack] = [:]
         func track(_ type: AVMediaType, _ id: CMPersistentTrackID) throws -> AVMutableCompositionTrack {
@@ -47,10 +101,12 @@ public struct Render: @unchecked Sendable {
             tracks[id] = t
             return t
         }
-        for (i, placed) in layout.enumerated() {
-            let clip = placed.clip
+        // En una misma pista hay que colocar por orden de aparición.
+        let overlays = project.overlayPieces.filter { $0.placed.start < total }.sorted { $0.placed.start < $1.placed.start }
+        for piece in project.mainPieces + overlays {
+            let placed = piece.placed, clip = placed.clip, lane = piece.lane
             guard let m = library.media[clip.mediaID] else { throw Self.missing }
-            let lane = CMPersistentTrackID(i % 2)
+            let room = min(placed.length, total - placed.start)     // una capa no alarga el video
             /// Coloca el tramo del clip siguiendo su mapa de tiempo. `base`: dónde empieza el clip en `source`.
             func lay(_ source: AVAssetTrack, base: CMTime, limit: CMTimeRange, into target: AVMutableCompositionTrack,
                      delay: Ticks = 0) throws {
@@ -58,10 +114,10 @@ public struct Render: @unchecked Sendable {
                 for i in 1..<map.local.count {
                     var (a, b) = (map.source[i - 1], map.source[i]), (from, to) = (map.local[i - 1], map.local[i])
                     if clip.isFrozen { b = clip.duration }
-                    if to > placed.length - delay {
-                        guard from < placed.length - delay else { break }
-                        if !clip.isFrozen { b = map.source(at: placed.length - delay) }
-                        to = placed.length - delay
+                    if to > room - delay {
+                        guard from < room - delay else { break }
+                        if !clip.isFrozen { b = map.source(at: room - delay) }
+                        to = room - delay
                     }
                     guard b > a, to > from else { continue }
                     let wanted = CMTimeRange(start: base + CMTime(ticks: a), duration: CMTime(ticks: b - a))
@@ -90,18 +146,22 @@ public struct Render: @unchecked Sendable {
                 base = CMTime(ticks: clip.start - ref.start)
                 limit = CMTimeRange(start: .zero, duration: CMTime(ticks: ref.duration))
             }
-            try lay(picture, base: base, limit: limit, into: track(.video, 1 + lane))
+            try lay(picture, base: base, limit: limit, into: track(.video, lane.video))
             if clip.look.hasEcho, !clip.isFrozen {
-                for n in 1...3 where Ticks(n) * Self.echoStep < placed.length {
-                    try lay(picture, base: base, limit: limit, into: track(.video, Self.echoTrack(n, lane)), delay: Ticks(n) * Self.echoStep)
+                for n in 1...3 where Ticks(n) * Self.echoStep < room {
+                    try lay(picture, base: base, limit: limit, into: track(.video, lane.echo(n)), delay: Ticks(n) * Self.echoStep)
                 }
+            }
+            if clip.isCut, let ref = clip.cutout?.span, let s = library.mattes[ref] {
+                try lay(s.track, base: CMTime(ticks: clip.start - ref.start), limit: CMTimeRange(start: .zero, duration: CMTime(ticks: ref.duration)),
+                        into: track(.video, lane.matte))
             }
             if clip.backdrop.kind == .video, let id = clip.backdrop.mediaID {
                 guard let v = library.media[id] else { throw Self.missing }
-                let target = try track(.video, 5 + lane)
+                let target = try track(.video, lane.backdrop)
                 var at: Ticks = 0
-                while at < placed.length {
-                    let part = min(v.duration, placed.length - at)
+                while at < room {
+                    let part = min(v.duration, room - at)
                     guard part > 0 else { break }
                     try target.insertTimeRange(CMTimeRange(start: v.videoStart, duration: CMTime(ticks: part)), of: v.video,
                                                at: CMTime(ticks: placed.start + at))
@@ -112,18 +172,17 @@ public struct Render: @unchecked Sendable {
                 let voice = clip.isVoiceOnly ? clip.voiceOnly.flatMap { library.voices[$0] } : nil
                 if clip.ramp != nil {
                     if let sound = try RampAudio.make(clip, placed.map, media: m, voice: voice) {
-                        try track(.audio, 3 + lane).insertTimeRange(CMTimeRange(start: .zero, duration: CMTime(ticks: placed.length)),
+                        try track(.audio, lane.audio).insertTimeRange(CMTimeRange(start: .zero, duration: CMTime(ticks: room)),
                                                                     of: sound.track, at: CMTime(ticks: placed.start))
                     }
                 } else if let voice, let ref = clip.voiceOnly {
                     try lay(voice.track, base: voice.offset + CMTime(ticks: clip.start - ref.start),
-                            limit: CMTimeRange(start: voice.offset, duration: CMTime(ticks: voice.duration)), into: track(.audio, 3 + lane))
+                            limit: CMTimeRange(start: voice.offset, duration: CMTime(ticks: voice.duration)), into: track(.audio, lane.audio))
                 } else if let audio = m.audio {
-                    try lay(audio.track, base: m.videoStart + entry, limit: audio.range, into: track(.audio, 3 + lane))
+                    try lay(audio.track, base: m.videoStart + entry, limit: audio.range, into: track(.audio, lane.audio))
                 }
             }
         }
-        let total = layout.last?.end ?? 0
         for (n, song) in project.music.enumerated() where song.at < total {
             guard let s = library.songs[song.file.id] else { throw Self.missing }
             let length = min(song.duration, total - song.at, s.duration - song.start)
@@ -138,8 +197,6 @@ public struct Render: @unchecked Sendable {
         audio = Self.audioMix(project, library)
         sources = library.media.values.map(\.url) + library.songs.values.map(\.url)
     }
-
-    static func echoTrack(_ n: Int, _ lane: CMPersistentTrackID) -> CMPersistentTrackID { 200 + CMPersistentTrackID(n) * 10 + lane }
 
     /// Color, encuadre, textos y volumen se pueden cambiar sin rehacer los cortes.
     public static func refresh(_ item: AVPlayerItem, project: Project, library: Library) throws {
@@ -174,26 +231,23 @@ public struct Render: @unchecked Sendable {
                 min(a > 0 ? Float(t - start) / Float(a) : 1, b > 0 ? Float(end - t) / Float(b) : 1, 1)
             })
         }
-        let layout = project.layout()
-        for (i, placed) in layout.enumerated() where !placed.clip.isFrozen {
-            let next = i + 1 < layout.count ? layout[i + 1].overlap : 0
-            let f = fades(placed.start, placed.end, max(placed.overlap, placed.clip.fadeIn), max(next, placed.clip.fadeOut))
-            automate(input(3 + CMPersistentTrackID(i % 2)), placed.start, placed.end, at: f.marks) { placed.clip.volume * f.gain($0) }
+        let layout = project.layout(), total = layout.last?.end ?? 0
+        let pieces = (project.mainPieces + project.overlayPieces).filter { !$0.placed.clip.isFrozen && $0.placed.start < total }
+        for piece in pieces {
+            let placed = piece.placed
+            let f = fades(placed.start, placed.end, max(placed.overlap, placed.clip.fadeIn), max(piece.next, placed.clip.fadeOut))
+            automate(input(piece.lane.audio), placed.start, placed.end, at: f.marks) { placed.clip.volume * f.gain($0) }
         }
-        let byTrack = Dictionary(grouping: layout.enumerated().filter { !$0.element.clip.isFrozen }) {
-            3 + CMPersistentTrackID($0.offset % 2)
-        }
-        for (id, parts) in byTrack {
-            guard parts.contains(where: { $0.element.clip.sound != Sound() }) else { continue }
-            input(id).audioTapProcessor = SoundTap.make(parts.map { ($0.element.start, $0.element.end, $0.element.clip.sound) })
+        for (id, parts) in Dictionary(grouping: pieces, by: \.lane.audio) {
+            guard parts.contains(where: { $0.placed.clip.sound != Sound() }) else { continue }
+            input(id).audioTapProcessor = SoundTap.make(parts.map(\.placed).sorted { $0.start < $1.start }.map { ($0.start, $0.end, $0.clip.sound) })
         }
 
-        let total = layout.last?.end ?? 0
-        let talk = talking(layout, library)
+        let talk = talking(pieces.map(\.placed), project.music, library)
         let attack = ticksPerSecond / 4, release = ticksPerSecond / 2
         for (n, song) in project.music.enumerated() where song.at < total {
             let end = min(song.at + song.duration, total), f = fades(song.at, end, song.fadeIn, song.fadeOut)
-            let duck = min(max(song.duck ?? 0, 0), 1)
+            let duck = song.isSong ? min(max(song.duck ?? 0, 0), 1) : 0
             let marks = duck > 0 ? talk.flatMap { [$0.lowerBound - attack, $0.lowerBound, $0.upperBound, $0.upperBound + release] } : []
             automate(input(1000 + CMPersistentTrackID(n)), song.at, end, at: f.marks + marks) { t in
                 var level: Float = 0
@@ -212,12 +266,21 @@ public struct Render: @unchecked Sendable {
     }
 
     /// Cuándo se habla, en tiempo de la línea. Las pausas cortas se unen para que la música no suba y baje.
-    static func talking(_ layout: [Placed], _ library: Library) -> [Range<Ticks>] {
+    static func talking(_ layout: [Placed], _ music: [MusicClip], _ library: Library) -> [Range<Ticks>] {
         var found: [Range<Ticks>] = []
         for p in layout where !p.clip.isFrozen && p.clip.volume > 0 {
             for r in library.speech[p.clip.mediaID] ?? [] {
                 let a = max(r.lowerBound, p.clip.start), b = min(r.upperBound, p.clip.start + p.clip.duration)
                 if b > a { found.append(p.time(ofKey: a)..<max(p.time(ofKey: b), p.time(ofKey: a) + 1)) }
+            }
+        }
+        // Las grabaciones de voz: donde de verdad suenan.
+        for v in music where v.role == .voice && v.volume > 0 {
+            guard let song = library.songs[v.file.id] else { continue }
+            let step = ticksPerSecond / Ticks(Song.peaksPerSecond), floor = max((song.peaks.max() ?? 0) * 0.08, 0.004)
+            for (i, peak) in song.peaks.enumerated() where peak > floor {
+                let t = v.at + Ticks(i) * step - v.start
+                if t >= v.at, t < v.at + v.duration { found.append(t..<(t + step)) }
             }
         }
         var merged: [Range<Ticks>] = []
@@ -240,33 +303,54 @@ public struct Render: @unchecked Sendable {
         comp.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
         comp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
 
-        let titles = project.titles.compactMap { t in TitleImage.make(t, canvas: size).map { TitleSpec(title: t, image: $0) } }
-        let layout = project.layout()
-        let layers = try layout.enumerated().map { i, placed in
-            guard let m = library.media[placed.clip.mediaID] else { throw missing }
-            let clip = placed.clip, lane = CMPersistentTrackID(i % 2)
-            var layer = LayerSpec(trackID: lane + 1, recipe: clip.look.parameters, kind: m.kind, orientedToSource: m.orientedToSource,
+        let layout = project.layout(), total = layout.last?.end ?? 0
+        func spec(_ piece: Piece) throws -> LayerSpec {
+            let placed = piece.placed, clip = placed.clip, lane = piece.lane
+            guard let m = library.media[clip.mediaID] else { throw missing }
+            var layer = LayerSpec(trackID: lane.video, recipe: clip.look.parameters, kind: m.kind, orientedToSource: m.orientedToSource,
                                   mediaSize: m.size, canvas: size, placed: placed)
             if clip.look.hasEcho, !clip.isFrozen {
-                layer.echoes = (1...3).filter { Ticks($0) * echoStep < placed.length }.map { echoTrack($0, lane) }
+                layer.echoes = (1...3).filter { Ticks($0) * echoStep < placed.length }.map { lane.echo($0) }
             }
             if clip.isSteady, let ref = clip.steady { layer.steady = library.steady[ref]?.tuned(clip) }
+            layer.photo = m.photo
+            if clip.isCut, let ref = clip.cutout?.span, library.mattes[ref] != nil { layer.matte = lane.matte }
             layer.lut = clip.look.lut.flatMap { LUT.texture($0.file) }
             layer.curves = clip.look.curves?.table
             if clip.backdrop.kind == .video, let v = clip.backdrop.mediaID.flatMap({ library.media[$0] }) {
-                layer.behind = BackdropVideo(trackID: 5 + lane, kind: v.kind, orientedToSource: v.orientedToSource, mediaSize: v.size)
+                layer.behind = BackdropVideo(trackID: lane.backdrop, kind: v.kind, orientedToSource: v.orientedToSource, mediaSize: v.size, photo: v.photo)
             }
             return layer
         }
+        let layers = try project.mainPieces.map(spec)
+        let overlays = try project.overlayPieces.filter { $0.placed.start < total }.map { piece in
+            var layer = try spec(piece)
+            layer.isOverlay = true
+            layer.behind = nil
+            layer.follower = Follower(piece.follow, in: layers)
+            return layer
+        }
+        let titles = project.titles.filter { !$0.text.isEmpty }
+            .map { TitleSpec(title: $0, canvas: size, follower: Follower($0.follow, in: layers)) }
         var segments: [SegmentInstruction] = []
+        /// Un tramo se parte donde entra o sale una capa, para pedir solo los videos que se ven.
+        func add(_ start: Ticks, _ length: Ticks, _ layers: [LayerSpec], _ transition: TransitionKind = .dissolve) {
+            guard length > 0 else { return }
+            let edges = overlays.flatMap { [$0.start, $0.start + $0.length] }.filter { $0 > start && $0 < start + length }
+            let marks = Set([start, start + length] + edges).sorted()
+            for (a, b) in zip(marks, marks.dropFirst()) {
+                segments.append(SegmentInstruction(range: a..<b, start: start, length: length, canvas: size, layers: layers,
+                                                   overlays: overlays.filter { $0.start < b && $0.start + $0.length > a },
+                                                   transition: transition, titles: titles, live: live))
+            }
+        }
         for (i, placed) in layout.enumerated() {
             if placed.overlap > 0 {
-                segments.append(SegmentInstruction(start: placed.start, length: placed.overlap, layers: [layers[i - 1], layers[i]],
-                                                   transition: placed.clip.transition?.kind ?? .dissolve, titles: titles, live: live))
+                add(placed.start, placed.overlap, [layers[i - 1], layers[i]], placed.clip.transition?.kind ?? .dissolve)
             }
             let from = placed.start + placed.overlap
             let to = i + 1 < layout.count ? layout[i + 1].start : placed.end
-            segments.append(SegmentInstruction(start: from, length: to - from, layers: [layers[i]], titles: titles, live: live))
+            add(from, to - from, [layers[i]])
         }
         comp.instructions = segments
         return comp
@@ -278,7 +362,14 @@ public struct Render: @unchecked Sendable {
     }
 
     static func canvasSize(_ project: Project, _ media: [UUID: Media]) -> CGSize {
-        let first = project.clips.first.flatMap { media[$0.mediaID]?.size } ?? CGSize(width: 1920, height: 1080)
+        // Manda el primer video; una foto solo si no hay videos, y sin pasar de 4K.
+        let sources = project.clips.compactMap { media[$0.mediaID] }
+        var first = (sources.first { !$0.isPhoto } ?? sources.first)?.size ?? CGSize(width: 1920, height: 1080)
+        if sources.allSatisfy(\.isPhoto) {
+            let k = min(max(first.width, first.height), 3840) / max(first.width, first.height)
+            let up = max(k, 1080 / min(first.width, first.height))       // un dibujo pequeño no debe dar un video diminuto
+            first = CGSize(width: first.width * up, height: first.height * up)
+        }
         let short = min(first.width, first.height)
         func even(_ v: CGFloat) -> CGFloat { max(2, (v / 2).rounded() * 2) }
         switch project.canvas {
@@ -306,14 +397,17 @@ public struct Render: @unchecked Sendable {
     }
 
     /// Escribe a un archivo temporal y solo reemplaza el destino si todo salió bien.
-    public func export(to output: URL, format: ExportFormat,
+    public func export(to output: URL, format: ExportFormat, size: ExportSize = .original,
                        progress: @escaping @Sendable (Double) -> Void) async throws {
         func real(_ u: URL) -> String { u.standardizedFileURL.resolvingSymlinksInPath().path.lowercased() }
         guard !sources.contains(where: { real($0) == real(output) })
         else { throw MotianError.message("You can't export over one of your original files") }
         guard let session = AVAssetExportSession(asset: composition, presetName: format.preset)
         else { throw MotianError.message("This Mac can't export in that format") }
-        session.videoComposition = video
+        let sized = video.mutableCopy() as! AVMutableVideoComposition
+        sized.renderSize = size.size(video.renderSize)
+        sized.instructions = video.instructions.map { ($0 as? SegmentInstruction)?.sharpened() ?? $0 }
+        session.videoComposition = sized
         session.audioMix = audio
         session.audioTimePitchAlgorithm = .spectral
 

@@ -8,7 +8,7 @@ struct Layer {
     float4 row0, row1;      // lienzo -> pixel de origen
     float4 source;          // ancho, alto, escala x, escala y
     float4 canvas;          // ancho, alto, tiempo, tiempo dentro del clip
-    float4 info;            // avance 0..1, tipo de color
+    float4 info;            // avance 0..1, tipo de color, foto, capa
 };
 typedef constant float *Recipe;
 struct Extra {              // mismo orden que ExtraUniform
@@ -17,9 +17,11 @@ struct Extra {              // mismo orden que ExtraUniform
     float4 mask, maskTune;
     float4 lutMin, lutMax;
     float4 flags;           // alfa, opacidad, curvas, LUT sobre Log
+    float4 matte0, matte1;  // pixel de origen -> silueta
 };
 
 constexpr sampler smp(filter::linear, address::clamp_to_edge);
+constexpr sampler mip(filter::linear, mip_filter::linear, address::clamp_to_edge);
 constexpr sampler mirror(filter::linear, address::mirrored_repeat);
 
 static float hash(float2 p, float t) {
@@ -106,7 +108,16 @@ static float3 decode(texture2d<float> yT, texture2d<float> cT, float2 uv, bool w
 // Lee el origen: luz lineal Rec.709 con exposicion, temperatura y tinte.
 static float3 readLinear(texture2d<float> yT, texture2d<float> cT, float2 pos, constant Layer &L, Recipe P) {
     int kind = int(L.info.y);
-    float3 rgb = decode(yT, cT, toSource(pos, L) / L.source.xy, kind != 0);
+    float2 uv = toSource(pos, L) / L.source.xy;
+    float3 rgb;
+    if (L.info.z > 0) {         // foto: alfa premultiplicado
+        float4 s = yT.sample(mip, uv, level(max(log2(L.row0.w), 0.0)));
+        rgb = s.a > 0.002 ? s.rgb / s.a : float3(0);
+    } else if (L.info.w > 0 && L.row0.w > 1.5) {
+        rgb = 0;
+        float2 d = L.row0.w * 0.25 / L.source.xy;
+        for (int i = 0; i < 4; i++) rgb += decode(yT, cT, uv + d * float2(i & 1 ? 1 : -1, i > 1 ? 1 : -1), kind != 0) * 0.25;
+    } else rgb = decode(yT, cT, uv, kind != 0);
     if (kind != 0) {
         rgb = kind == 1 ? float3(logToLinear(rgb.r), logToLinear(rgb.g), logToLinear(rgb.b))
                         : float3(hlgToLinear(rgb.r), hlgToLinear(rgb.g), hlgToLinear(rgb.b));
@@ -164,12 +175,18 @@ kernel void glowSource(texture2d<float> yT [[texture(0)]], texture2d<float> cT [
 
 kernel void shade(texture2d<float> yT [[texture(0)]], texture2d<float> cT [[texture(1)]],
                   texture2d<float, access::write> out [[texture(2)]], texture2d<float> glowT [[texture(3)]],
-                  texture3d<float> lutT [[texture(4)]],
+                  texture3d<float> lutT [[texture(4)]], texture2d<float> matteT [[texture(5)]],
                   constant Layer &L [[buffer(0)]], Recipe P [[buffer(1)]],
                   constant Extra &X [[buffer(2)]], constant float4 *curves [[buffer(3)]],
                   uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
     float2 size = L.canvas.xy, pos0 = (float2(gid) + 0.5) * L.source.zw;
+    bool overlay = L.info.w > 0;
+    if (overlay) {
+        pos0 = float2(dot(X.place0.xyz, float3(pos0, 1)), dot(X.place1.xyz, float3(pos0, 1)));
+        if (any(pos0 < 0.0) || any(pos0 > size)) { out.write(float4(0), gid); return; }
+    }
+    float2 rest = toSource(pos0, L);
     float unit = min(size.x, size.y) / 1080.0;      // mismo aspecto en HD y 4K
     float time = L.canvas.z;
     float2 uv = pos0 / size;
@@ -193,9 +210,16 @@ kernel void shade(texture2d<float> yT [[texture(0)]], texture2d<float> cT [[text
     float alpha = 1.0;
     if (X.flags.x > 0) {        // se va a componer sobre otra imagen
         float2 inside = min(src, L.source.xy - src);
+        if (overlay) inside = min(inside, min(rest, L.source.xy - rest)) / max(L.row0.w, 0.001);
         alpha = clamp(min(inside.x, inside.y) + 0.5, 0.0, 1.0) * X.flags.y;
-        float2 q = float2(dot(X.place0.xyz, float3(pos, 1)), dot(X.place1.xyz, float3(pos, 1)));
+        float2 q = overlay ? pos : float2(dot(X.place0.xyz, float3(pos, 1)), dot(X.place1.xyz, float3(pos, 1)));
+        if (L.info.z > 0) alpha *= yT.sample(mip, src / L.source.xy, level(max(log2(L.row0.w), 0.0))).a;
         if (X.flags.x > 1.5) alpha = maskAlpha(q, X); else alpha *= maskAlpha(q, X);
+        if (X.matte0.w > 0) {
+            float2 m = float2(dot(X.matte0.xyz, float3(src, 1)), dot(X.matte1.xyz, float3(src, 1)));
+            float v = (matteT.sample(smp, m).r * 65535.0 - 4096.0) / 56064.0;
+            alpha *= X.matte0.w < X.matte1.w ? smoothstep(X.matte0.w, X.matte1.w, v) : 1.0 - smoothstep(X.matte1.w, X.matte0.w, v);
+        }
         if (alpha <= 0) { out.write(float4(0), gid); return; }
     } else if (any(src < 0.0) || any(src > L.source.xy)) { out.write(float4(0, 0, 0, 1), gid); return; }
 
@@ -369,6 +393,13 @@ kernel void over(texture2d<float> F [[texture(0)]], texture2d<float> B [[texture
     if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
     float4 f = F.read(gid), b = B.sample(smp, (float2(gid) + 0.5) / float2(out.get_width(), out.get_height()));
     out.write(float4(mix(b.rgb, f.rgb, f.a), keep > 0 ? b.a : 1.0), gid);
+}
+// F sobre lo que ya hay
+kernel void lay(texture2d<float> F [[texture(0)]], texture2d<float, access::read_write> out [[texture(1)]],
+                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+    float4 f = F.read(gid);
+    if (f.a > 0) out.write(float4(mix(out.read(gid).rgb, f.rgb, f.a), 1), gid);
 }
 // Estela: la imagen actual y hasta tres anteriores
 kernel void trails(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float> c [[texture(2)]],

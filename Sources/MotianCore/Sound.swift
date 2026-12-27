@@ -14,7 +14,7 @@ public struct Sound: Codable, Equatable, Sendable {
     public static func leveling(_ media: Media, from start: Ticks, length: Ticks) async throws -> Float? {
         guard media.audio != nil else { return nil }
         let ranges = try await Silence.speech(in: media, from: start, length: length)
-        return try await Task.detached(priority: .userInitiated) {
+        return try await onOwnThread { _ in
             // En estéreo: al pasar a mono, macOS cambia el nivel.
             let all = try readStereo(media, Span(mediaID: UUID(), start: start, duration: length, factor: 1))
             var power: Float = 0, count = 0, peak: Float = 0
@@ -30,7 +30,7 @@ public struct Sound: Codable, Equatable, Sendable {
             guard count > 0, peak > 0.0005 else { return nil }
             let level = 10 * log10(power / Float(count))
             return min(max((-19 - level).rounded(), -12), 24)
-        }.value
+        }
     }
 }
 

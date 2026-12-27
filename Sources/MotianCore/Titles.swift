@@ -13,17 +13,19 @@ final class TitleImage: @unchecked Sendable {
 
     private struct Key: Hashable {
         let text: String, style: TitleStyle, color: RGB, size: Double, width: CGFloat, height: CGFloat
+        let effect: WordEffect, accent: RGB, word: Int
     }
     private static let lock = NSLock()
     private nonisolated(unsafe) static var cache: [Key: TitleImage] = [:]
 
-    static func make(_ title: Title, canvas: CGSize) -> TitleImage? {
+    /// `word`: la palabra que se está diciendo, si el texto las resalta.
+    static func make(_ title: Title, canvas: CGSize, word: Int = 0) -> TitleImage? {
         let key = Key(text: title.text, style: title.style, color: title.color, size: title.size,
-                      width: canvas.width, height: canvas.height)
+                      width: canvas.width, height: canvas.height, effect: title.effect, accent: title.accent, word: title.effect == .none ? 0 : word)
         if let hit = lock.withLock({ cache[key] }) { return hit }
-        guard let image = draw(title, canvas: canvas) else { return nil }
+        guard let image = draw(title, canvas: canvas, word: word) else { return nil }
         lock.withLock {
-            if cache.count > 24 { cache.removeAll() }
+            if cache.count > 48 { cache.removeAll() }
             cache[key] = image
         }
         return image
@@ -71,11 +73,29 @@ final class TitleImage: @unchecked Sendable {
         return (text, a)
     }
 
-    private static func draw(_ title: Title, canvas: CGSize) -> TitleImage? {
+    private static func draw(_ title: Title, canvas: CGSize, word: Int) -> TitleImage? {
         guard !title.text.isEmpty, let device = try? Renderer.shared.get().queue.device else { return nil }
         let unit = min(canvas.width, canvas.height) / 1080
         let (text, attributes) = attributes(title, unit: unit)
-        let string = NSAttributedString(string: text, attributes: attributes)
+        let string = NSMutableAttributedString(string: text, attributes: attributes)
+        var boxed: NSRange?
+        if title.effect != .none {
+            let words = Title.wordRanges(text)
+            guard !words.isEmpty else { return nil }
+            let n = min(max(word, 0), words.count - 1)
+            let accent = NSColor(srgbRed: title.accent.r, green: title.accent.g, blue: title.accent.b, alpha: 1)
+            switch title.effect {
+            case .none: break
+            case .color: string.addAttribute(.foregroundColor, value: accent, range: words[n])
+            case .fill: for w in words[...n] { string.addAttribute(.foregroundColor, value: accent, range: w) }
+            case .box:
+                boxed = words[n]
+                let light = 0.2126 * title.accent.r + 0.7152 * title.accent.g + 0.0722 * title.accent.b
+                string.addAttribute(.foregroundColor, value: light > 0.45 ? NSColor.black : .white, range: words[n])
+                string.removeAttribute(.shadow, range: words[n])
+            case .single: string.setAttributedString(string.attributedSubstring(from: words[n]))
+            }
+        }
         let limit = NSSize(width: canvas.width * 0.92, height: .greatestFiniteMagnitude)
         let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
         let box = string.boundingRect(with: limit, options: options)
@@ -93,6 +113,22 @@ final class TitleImage: @unchecked Sendable {
             NSColor.black.withAlphaComponent(0.62).setFill()
             NSBezierPath(roundedRect: area.insetBy(dx: -26 * unit, dy: -12 * unit), xRadius: 14 * unit, yRadius: 14 * unit).fill()
         }
+        if let boxed {
+            // Mismo acomodo de líneas que el dibujo, para saber dónde quedó la palabra.
+            let storage = NSTextStorage(attributedString: string), layout = NSLayoutManager()
+            let container = NSTextContainer(size: NSSize(width: area.width + 0.5, height: .greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            layout.addTextContainer(container)
+            storage.addLayoutManager(layout)
+            let r = layout.boundingRect(forGlyphRange: layout.glyphRange(forCharacterRange: boxed, actualCharacterRange: nil), in: container)
+            let font = attributes[.font] as? NSFont ?? .systemFont(ofSize: 50)
+            // La caja abraza las letras, no el interlineado.
+            let tall = font.capHeight * 1.65, middle = area.maxY - r.minY - layout.defaultBaselineOffset(for: font) + font.capHeight / 2
+            let pad = font.capHeight * 0.32
+            NSColor(srgbRed: title.accent.r, green: title.accent.g, blue: title.accent.b, alpha: 1).setFill()
+            NSBezierPath(roundedRect: NSRect(x: area.minX + r.minX - pad, y: middle - tall / 2, width: r.width + pad * 2, height: tall),
+                         xRadius: tall * 0.22, yRadius: tall * 0.22).fill()
+        }
         string.draw(with: area, options: options)
 
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
@@ -106,11 +142,16 @@ final class TitleImage: @unchecked Sendable {
 /// Un texto listo para componer.
 struct TitleSpec {
     let title: Title
-    let image: TitleImage
+    let canvas: CGSize
+    var follower: Follower?
 
     /// Posición, tamaño y opacidad en el instante `t`; nil si no se ve.
-    func state(at t: Ticks, canvas: CGSize) -> (place: SIMD4<Float>, alpha: Float)? {
+    /// La imagen se dibuja al usarla y queda guardada: un proyecto con cientos de subtítulos no los prepara todos.
+    func state(at t: Ticks) -> (image: TitleImage, place: SIMD4<Float>, alpha: Float)? {
         guard t >= title.at, t < title.at + title.duration else { return nil }
+        let words = title.effect == .none ? [] : title.wordTimes(), local = t - title.at
+        let word = max((words.firstIndex { $0 > local } ?? words.count) - 1, 0)
+        guard let image = TitleImage.make(title, canvas: canvas, word: word) else { return nil }
         let ramp = min(0.4, Double(title.duration) / Double(ticksPerSecond) / 2)
         let since = Double(t - title.at) / Double(ticksPerSecond)
         let left = Double(title.at + title.duration - t) / Double(ticksPerSecond)
@@ -122,7 +163,64 @@ struct TitleSpec {
             if title.animation == .rise { dy = (1 - enter) * 0.05 * canvas.height }
             if title.animation == .pop { scale = 0.6 + 0.4 * enter }
         }
-        return (SIMD4(Float(title.x * canvas.width), Float(title.y * canvas.height + dy),
-                      Float(image.size.width * scale), Float(image.size.height * scale)), Float(alpha))
+        if title.effect == .single, words.indices.contains(word) {     // cada palabra entra con un pequeño salto
+            scale *= 0.75 + 0.25 * ease(Double(max(local - words[word], 0)) / Double(ticksPerSecond) / 0.12)
+        }
+        var x = title.x, y = title.y
+        if let s = follower?.shift(at: t) {
+            x += s.x
+            y += s.y
+            scale *= s.scale
+        }
+        return (image, SIMD4(Float(x * canvas.width), Float(y * canvas.height + dy),
+                             Float(image.size.width * scale), Float(image.size.height * scale)), Float(alpha))
+    }
+}
+
+// MARK: Palabras
+
+extension Title {
+    /// Dónde está cada palabra del texto.
+    static func wordRanges(_ text: String) -> [NSRange] {
+        let all = text as NSString
+        var found: [NSRange] = [], at = 0
+        while at < all.length {
+            let start = all.rangeOfCharacter(from: .whitespacesAndNewlines.inverted, range: NSRange(location: at, length: all.length - at)).location
+            guard start != NSNotFound else { break }
+            let gap = all.rangeOfCharacter(from: .whitespacesAndNewlines, range: NSRange(location: start, length: all.length - start)).location
+            let end = gap == NSNotFound ? all.length : gap
+            found.append(NSRange(location: start, length: end - start))
+            at = end
+        }
+        return found
+    }
+
+    /// Cuándo empieza cada palabra, desde el inicio del texto. Si se corrigió el texto y ya no coinciden, se reparten según su largo.
+    func wordTimes() -> [Ticks] {
+        let sizes = Self.wordRanges(text).map { $0.length + 1 }
+        if let words, words.count == sizes.count { return words }
+        let total = max(sizes.reduce(0, +), 1)
+        var sum = 0
+        return sizes.map { n in defer { sum += n }; return duration * Ticks(sum) / Ticks(total) }
+    }
+}
+
+extension Project {
+    /// Mueve los bordes de un texto; sus palabras se quedan donde se dicen.
+    public mutating func trimTitle(_ id: UUID, startBy: Ticks = 0, endBy: Ticks = 0) {
+        let frame = frame
+        updateTitle(id) { t in
+            let d = min(max(startBy, -t.at), t.duration - frame)
+            t.at += d
+            t.duration += endBy - d
+            t.words = t.words.map { $0.map { $0 - d } }
+        }
+    }
+}
+
+extension Render {
+    /// Tamaño de un texto en el lienzo, para dibujar su marco.
+    public static func size(of title: Title, _ project: Project, _ library: Library) -> CGSize? {
+        TitleImage.make(title, canvas: canvasSize(project, library.media))?.size
     }
 }

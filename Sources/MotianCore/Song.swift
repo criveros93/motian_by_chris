@@ -20,7 +20,7 @@ public struct Song: @unchecked Sendable {
         offset = range.start
         duration = range.duration.ticks
         guard duration > 0 else { throw MotianError.message("\(url.lastPathComponent): is empty") }
-        peaks = try await Task.detached { [asset] in try Self.readPeaks(asset, t) }.value
+        peaks = try await onOwnThread { [asset] _ in try Self.readPeaks(asset, t) }
     }
 
     public func reference() -> MediaRef {

@@ -4,7 +4,7 @@ import MotianCore
 import UniformTypeIdentifiers
 
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case effects = "Effects", color = "Color", motion = "Motion", cutout = "Cutout", speed = "Speed", audio = "Audio", transition = "Transition"
+    case effects = "Effects", color = "Color", motion = "Motion", cutout = "Cutout", speed = "Speed", audio = "Audio", transition = "Transition", layer = "Layer"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -15,6 +15,7 @@ enum InspectorTab: String, CaseIterable, Identifiable {
         case .speed: "gauge.with.needle"
         case .audio: "waveform"
         case .transition: "circle.lefthalf.filled"
+        case .layer: "square.stack.3d.up"
         }
     }
 }
@@ -32,13 +33,13 @@ extension UTType {
 final class Editor {
     let player = AVPlayer()
     private(set) var project = Project()
-    private(set) var library = Library()
+    fileprivate(set) var library = Library()
     private(set) var strips: [UUID: [CGImage]] = [:]
     private(set) var playhead: Ticks = 0
     private(set) var playing = false
     private(set) var fileURL: URL?
     private(set) var dirty = false
-    private(set) var loading = false { didSet { if !loading { openPending() } } }
+    fileprivate(set) var loading = false { didSet { if !loading { openPending() } } }
     var progress: Double?
     var selection: UUID?        // un clip, un texto o una canción
     var tab = InspectorTab.effects
@@ -56,6 +57,10 @@ final class Editor {
     private(set) var scopeImage: CGImage?
     private var listening = false
     var format = ExportFormat.hevc
+    var exportSize = ExportSize.original
+    var picking: UUID?          // texto o capa que espera a que se elija qué seguir
+    fileprivate(set) var recording: Recording?
+    fileprivate var sample: AVAudioPlayer?      // para escuchar un efecto antes de ponerlo
     var message: String?
 
     private var undoStack: [Project] = []
@@ -71,7 +76,7 @@ final class Editor {
     private var pendingOpen: [URL] = []
     private let recoveryURL: URL
 
-    var busy: Bool { progress != nil || loading }
+    var busy: Bool { progress != nil || loading || recording != nil }
     var canUndo: Bool { !undoStack.isEmpty && !busy }
     var canRedo: Bool { !redoStack.isEmpty && !busy }
     var title: String {
@@ -79,8 +84,9 @@ final class Editor {
     }
     /// El clip elegido o, si no hay, el que se está viendo.
     var current: TimelineClip? {
-        project.clips.first { $0.id == selection } ?? project.clip(at: playhead)?.clip
+        project.allClips.first { $0.id == selection } ?? project.clip(at: playhead)?.clip
     }
+    var selectedOverlay: Overlay? { selection.flatMap { project.overlay($0) } }
     var selectedTitle: Title? { project.titles.first { $0.id == selection } }
     var selectedMusic: MusicClip? { project.music.first { $0.id == selection } }
 
@@ -92,6 +98,7 @@ final class Editor {
                 guard let self else { return }
                 self.playing = self.player.rate != 0
                 if self.playing && !self.seeking { self.playhead = min(max(0, time.ticks), self.project.duration) }
+                self.watchRecording()
                 if self.playing, !self.seeking, let t = self.trailer, !t.waiting, self.playhead >= t.end {
                     self.player.pause()
                     self.playing = false
@@ -101,7 +108,10 @@ final class Editor {
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.writeRecovery() }
+            MainActor.assumeIsolated {
+                self?.recording?.recorder.stop()      // que el archivo quede completo
+                self?.writeRecovery()
+            }
         }
     }
 
@@ -141,9 +151,10 @@ final class Editor {
     private func apply(_ next: Project) {
         let sameCuts = next.sameCuts(as: project)
         project = next
-        if let selection, project.index(selection) == nil, selectedTitle == nil, selectedMusic == nil {
+        if let selection, project.index(selection) == nil, selectedOverlay == nil, selectedTitle == nil, selectedMusic == nil {
             self.selection = nil
         }
+        picking = nil
         do {
             if sameCuts, let item = player.currentItem {
                 try Render.refresh(item, project: project, library: library)
@@ -163,6 +174,10 @@ final class Editor {
 
     func split() {
         message = nil
+        // Con una capa elegida bajo el cabezal, se corta la capa.
+        if let id = selectedOverlay?.id, let p = project.placed(id), playhead > p.start, playhead < p.end {
+            return edit { p in if let right = p.splitOverlay(id, at: playhead) { selection = right } }
+        }
         edit { p in if let right = p.split(at: playhead) { selection = right } }
         if project.layout().contains(where: { playhead >= $0.start && playhead <= $0.start + $0.overlap && $0.overlap > 0 }) {
             message = "You can't split inside a transition."
@@ -192,6 +207,8 @@ final class Editor {
             p.titles.append(title)
             selection = title.id
         }
+        // Al primer instante aún está apareciendo y no se vería.
+        seek(title.at + min(ticksPerSecond / 2, title.duration / 2))
     }
 
     func chooseMusic() {
@@ -208,7 +225,7 @@ final class Editor {
         message = nil
         Task {
             var new: [MusicClip] = [], errors: [String] = []
-            var at = project.music.map { $0.at + $0.duration }.max() ?? 0
+            var at = project.music.filter(\.isSong).map { $0.at + $0.duration }.max() ?? 0
             for url in urls {
                 do {
                     let song = try await Song(url: url)
@@ -259,7 +276,7 @@ final class Editor {
                 library.smooth[ref] = try await SmoothVideo(url: file)
                 while busy { try await Task.sleep(for: .milliseconds(200)) }
                 try Task.checkCancellation()
-                if project.clips.contains(where: { $0.id == clip.id && $0.smooth == ref }) {
+                if project.allClips.contains(where: { $0.id == clip.id && $0.smooth == ref }) {
                     reload()        // se regeneró un archivo borrado: el proyecto no cambia
                 } else {
                     edit { $0.update(clip.id) { $0.smooth = ref } }
@@ -284,7 +301,7 @@ final class Editor {
     // MARK: Herramientas inteligentes
 
     /// Trabajo largo: bloquea la edición, muestra avance y aplica el resultado como un solo cambio.
-    private func run(_ label: String, _ body: @escaping () async throws -> ((inout Project) -> Void)?) {
+    fileprivate func run(_ label: String, _ body: @escaping () async throws -> ((inout Project) -> Void)?) {
         guard !busy else { return }
         player.pause()
         loading = true
@@ -307,7 +324,7 @@ final class Editor {
 
     func cancelWork() { workTask?.cancel() }
 
-    private func setProgress(_ value: Double) { if work != nil { work?.progress = value } }
+    fileprivate func setProgress(_ value: Double) { if work != nil { work?.progress = value } }
 
     private func analyze(_ ids: [UUID]) async throws {
         let todo = Set(ids).filter { analyses[$0] == nil }
@@ -354,7 +371,8 @@ final class Editor {
     }
 
     func makeMovie(style: MovieStyle, seconds: Int?, aspect: Aspect, title: String, song: URL?) {
-        let refs = project.media.filter { $0.origin == nil }
+        let refs = project.media.filter { $0.origin == nil && !$0.isPhoto }
+        guard !refs.isEmpty else { return message = "Auto Movie needs at least one video." }
         run("Auto Movie") { [self] in
             try await analyze(refs.map(\.id))
             var file: MediaRef?
@@ -381,12 +399,12 @@ final class Editor {
         }
     }
 
-    func makeCaptions(language: Locale) {
+    func makeCaptions(language: Locale, style: CaptionStyle = .classic) {
         run("Captions") { [self] in
             work?.progress = -1     // sin avance conocido
             let words = try await Captions.transcribe(project, library: library, language: language)
             let vertical = Render.canvasSize(project, library).map { $0.height > $0.width } ?? false
-            let titles = Captions.titles(words, project: project, vertical: vertical)
+            let titles = Captions.titles(words, project: project, vertical: vertical, style: style)
             guard !titles.isEmpty else { throw MotianError.message("No speech found in your clips") }
             message = "Added \(titles.count) captions. Click one in the timeline to edit it."
             return { p in
@@ -487,15 +505,32 @@ final class Editor {
         }
     }
 
+    /// Separa al sujeto del fondo. La primera vez deja un fondo a la vista solo si no hay otro elegido.
+    func cutOut(_ clip: TimelineClip, _ target: Cutout.Target = .auto) {
+        guard let m = library.media[clip.mediaID] else { return }
+        run("Finding the Subject") { [self] in
+            let span = Span(mediaID: clip.mediaID, start: clip.start, duration: clip.duration, factor: target.rawValue)
+            library.mattes[span] = try await Matte.make(span, media: m) { [weak self] value in Task { @MainActor in self?.setProgress(value) } }
+            return { p in
+                let layer = p.overlay(clip.id) != nil
+                p.update(clip.id) { c in
+                    var cut = c.cutout ?? Cutout(span: span)
+                    cut.span = span
+                    // Un clip principal sin nada detrás quedaría sobre negro.
+                    if c.cutout == nil, !layer, c.backdrop.kind == .black { c.backdrop = Backdrop(kind: .blur) }
+                    c.cutout = cut
+                }
+            }
+        }
+    }
+
     func findKeyColor(_ clip: TimelineClip) {
         run("Finding the screen color") { [self] in
-            var p = project
-            p.update(clip.id) { c in
-                (c.look, c.chroma, c.mask, c.backdrop, c.place, c.keys) = (Look(), nil, nil, Backdrop(), Place(), [])
-            }
-            guard let placed = p.layout().first(where: { $0.clip.id == clip.id }) else { return nil }
+            var c = clip
+            (c.look, c.chroma, c.mask, c.cutout, c.backdrop, c.place, c.keys) = (Look(), nil, nil, nil, Backdrop(), Place(), [])
+            guard let placed = placed(clip) else { return nil }
             let inside = playhead >= placed.start + placed.overlap && playhead < placed.end
-            let image = try await Render(project: p, library: library).frame(at: inside ? playhead : placed.start + placed.length / 2)
+            let image = try await Render(project: project.solo(c), library: library).frame(at: inside ? playhead - placed.start : placed.length / 2)
             guard let color = ChromaKey.detect(in: image)
             else { throw MotianError.message("No green or blue screen found around the edges. You can pick the color yourself.") }
             return { $0.update(clip.id) { c in
@@ -517,7 +552,7 @@ final class Editor {
 
     // MARK: Fotogramas clave
 
-    private func placed(_ clip: TimelineClip) -> Placed? { project.layout().first { $0.clip.id == clip.id } }
+    private func placed(_ clip: TimelineClip) -> Placed? { project.placed(clip.id) }
     func keyTime(_ clip: TimelineClip) -> Ticks { placed(clip)?.keyTime(at: playhead) ?? clip.start }
     func keyIndex(_ clip: TimelineClip) -> Int? { clip.key(at: keyTime(clip), frame: project.frame) }
 
@@ -546,7 +581,7 @@ final class Editor {
 
     /// Busca los golpes de las canciones nuevas, en segundo plano.
     private func findBeats() {
-        guard !findingBeats, let id = project.music.map(\.file.id).first(where: { rhythms[$0] == nil && library.songs[$0] != nil }),
+        guard !findingBeats, let id = project.music.filter(\.isSong).map(\.file.id).first(where: { rhythms[$0] == nil && library.songs[$0] != nil }),
               let song = library.songs[id] else { return }
         findingBeats = true
         Task {
@@ -583,7 +618,7 @@ final class Editor {
     /// Si alguna canción debe bajar al hablar, escucha los videos que falten (en segundo plano).
     private func listen() {
         guard !listening, project.music.contains(where: { ($0.duck ?? 0) > 0 }) else { return }
-        let todo = Set(project.clips.map(\.mediaID)).filter { library.speech[$0] == nil && library.media[$0] != nil }
+        let todo = Set(project.allClips.map(\.mediaID)).filter { library.speech[$0] == nil && library.media[$0] != nil }
         guard !todo.isEmpty else { return }
         listening = true
         Task {
@@ -632,6 +667,7 @@ final class Editor {
     // MARK: Reproducción
 
     func togglePlay() {
+        if recording != nil { return stopRecording() }
         guard player.currentItem != nil, !busy else { return }
         if player.rate != 0 {
             player.pause()
@@ -699,12 +735,12 @@ final class Editor {
 
     func chooseMedia() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.movie]
+        panel.allowedContentTypes = [.movie, .image]
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK { importMedia(panel.urls) }
     }
 
-    func importMedia(_ urls: [URL], addAt index: Int? = nil, addToTimeline add: Bool = false) {
+    func importMedia(_ urls: [URL], addAt index: Int? = nil, addToTimeline add: Bool = false, asLayer: Bool = false, at t: Ticks? = nil) {
         guard !busy, !urls.isEmpty else { return }
         loading = true
         message = nil
@@ -726,12 +762,17 @@ final class Editor {
             loading = false
             edit { p in
                 p.media += new
+                if asLayer {
+                    for id in ids { if let made = p.addOverlay(mediaID: id, at: t ?? playhead, place: spot(for: id)) { selection = made; tab = .layer } }
+                    return
+                }
                 guard add else { return }
                 for (n, id) in ids.enumerated() {
                     selection = p.insert(mediaID: id, at: index.map { $0 + n }, sourceFPS: library.media[id]?.fps ?? 30)
                 }
             }
             if !errors.isEmpty { message = errors.joined(separator: "\n") }
+            else if asLayer { showSelection() }
             makeStrips(new.map(\.id))
         }
     }
@@ -740,7 +781,7 @@ final class Editor {
         Task {
             for id in ids where strips[id] == nil {
                 guard let m = library.media[id] else { continue }
-                let count = min(max(Int(m.duration / ticksPerSecond), 4), 24)
+                let count = m.isPhoto ? 1 : min(max(Int(m.duration / ticksPerSecond), 4), 24)
                 strips[id] = try? await m.thumbnails(count: count)
             }
         }
@@ -851,11 +892,11 @@ final class Editor {
                         p.media[i].path = file.path
                         continue
                     }
-                    guard let found = locate(p.media[i], near: url) else {
+                    guard let found = Sticker.restore(p.media[i].path) ?? locate(p.media[i], near: url, type: p.media[i].isPhoto ? .image : .movie) else {
                         throw MotianError.message("Couldn't open the project: “\(p.media[i].name)” is missing")
                     }
                     let m = try await Media(url: found)
-                    guard p.clips.allSatisfy({
+                    guard p.allClips.allSatisfy({
                         $0.mediaID != p.media[i].id || $0.start + $0.duration <= m.duration
                     }) else { throw MotianError.message("“\(found.lastPathComponent)” is shorter than the original video") }
                     loaded.media[p.media[i].id] = m
@@ -869,7 +910,7 @@ final class Editor {
                         p.music[i].file.path = known.url.path
                         continue
                     }
-                    guard let found = locate(ref, near: url, type: .audio) else {
+                    guard let found = SoundEffect.restore(ref.path) ?? locate(ref, near: url, type: .audio) else {
                         throw MotianError.message("Couldn't open the project: the song “\(ref.name)” is missing")
                     }
                     let song = try await Song(url: found)
@@ -880,20 +921,23 @@ final class Editor {
                     p.music[i].file.path = found.path
                     p.music[i].file.bookmark = try? found.bookmarkData()
                 }
-                for ref in Set(p.clips.compactMap(\.smooth)) {
+                for ref in Set(p.allClips.compactMap(\.smooth)) {
                     // Si se borró de la caché, el clip se ve sin suavizar y se puede regenerar.
                     guard let m = loaded.media[ref.mediaID] else { continue }
                     let file = SmoothVideo.cacheURL(ref, media: m)
                     if FileManager.default.fileExists(atPath: file.path) { loaded.smooth[ref] = try? await SmoothVideo(url: file) }
                 }
                 // Se guardan en la caché; si se borraron, se rehacen.
-                for ref in Set(p.clips.compactMap(\.steady)) {
+                for ref in Set(p.allClips.compactMap(\.steady)) {
                     if let m = loaded.media[ref.mediaID] { loaded.steady[ref] = try? await SteadyPath.analyze(ref, media: m) { _ in } }
                 }
-                for ref in Set(p.clips.compactMap(\.voiceOnly)) {
+                for ref in Set(p.allClips.compactMap(\.cutout?.span)) {
+                    if let m = loaded.media[ref.mediaID] { loaded.mattes[ref] = try? await Matte.make(ref, media: m) { _ in } }
+                }
+                for ref in Set(p.allClips.compactMap(\.voiceOnly)) {
                     if let m = loaded.media[ref.mediaID] { loaded.voices[ref] = try? await VoiceIsolation.make(ref, media: m) { _ in } }
                 }
-                let lost = Set(p.clips.compactMap(\.look.lut?.file)).filter { !LUT.exists($0) }
+                let lost = Set(p.allClips.compactMap(\.look.lut?.file)).filter { !LUT.exists($0) }
                 if !lost.isEmpty { message = "Missing LUT: \(lost.sorted().joined(separator: ", ")). Import it again to see its colors." }
                 replace(with: p, library: loaded, file: saved == nil ? url : saved?.file,
                         dirty: saved?.dirty ?? false)
@@ -1002,7 +1046,7 @@ final class Editor {
         message = nil
         exportTask = Task {
             do {
-                try await Render(project: project, library: library).export(to: url, format: format) { value in
+                try await Render(project: project, library: library).export(to: url, format: format, size: exportSize) { value in
                     Task { @MainActor in if self.progress != nil { self.progress = value } }
                 }
                 message = "Exported: \(url.lastPathComponent)"
@@ -1014,4 +1058,221 @@ final class Editor {
     }
 
     func cancelExport() { exportTask?.cancel() }
+}
+
+// MARK: - Capas
+
+extension Editor {
+    /// Una foto o logo va al centro; un video, a una esquina.
+    fileprivate func spot(for id: UUID) -> Place {
+        guard let m = library.media[id], let canvas = Render.canvasSize(project, library) else { return Place(scale: 0.5) }
+        return (m.isPhoto ? LayerSpot.center : .topRight).place(m.size, canvas: canvas)
+    }
+
+    func addLayer(_ mediaID: UUID, at t: Ticks? = nil) {
+        guard library.media[mediaID] != nil, !project.clips.isEmpty else { return }
+        edit { p in selection = p.addOverlay(mediaID: mediaID, at: t ?? playhead, place: spot(for: mediaID)) }
+        tab = .layer
+        showSelection()
+    }
+
+    func chooseLayer() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie, .image]
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose photos or videos to put on top of your video."
+        if panel.runModal() == .OK { importMedia(panel.urls, asLayer: true) }
+    }
+
+    func addSticker(_ emoji: String) {
+        do { importMedia([try Sticker.file(emoji)], asLayer: true) } catch { message = error.localizedDescription }
+    }
+
+    /// Lleva el cabezal a donde se ve la capa elegida.
+    func showSelection() {
+        guard let id = selection, let p = project.placed(id), playhead < p.start || playhead >= p.end else { return }
+        player.pause()
+        seek(p.start)
+    }
+
+    func liftToLayer(_ id: UUID) {
+        guard project.clips.count > 1 else { return message = "Your main video needs at least one clip." }
+        edit { $0.lift(id) }
+        selection = id
+        guard let m = selectedOverlay.flatMap({ library.media[$0.clip.mediaID] }), let canvas = Render.canvasSize(project, library) else { return }
+        edit { $0.update(id) { $0.place = LayerSpot.topRight.place(m.size, canvas: canvas); $0.keys = [] } }
+        tab = .layer
+        showSelection()
+    }
+
+    /// Mover o agrandar con el ratón lo elegido. `x` e `y`: desplazamiento de una capa, o centro de un texto.
+    func place(x: Double?, y: Double?, size: Double?) {
+        if let t = selectedTitle {
+            edit("\(t.id)/drag") { $0.updateTitle(t.id) { t in
+                if let x { t.x = min(max(x, -0.2), 1.2) }
+                if let y { t.y = min(max(y, -0.2), 1.2) }
+                if let size { t.size = min(max(size, 0.3), 3) }
+            } }
+        } else if let o = selectedOverlay {
+            let t = keyTime(o.clip), frame = project.frame
+            edit("\(o.id)/drag/\(t)") { $0.update(o.id) { c in
+                var p = c.place(at: t)
+                if let x { p.x = min(max(x, -1), 1) }
+                if let y { p.y = min(max(y, -1), 1) }
+                if let size { p.scale = min(max(size, 0.03), 4) }
+                c.setPlace(p, at: t, frame: frame)
+            } }
+        }
+    }
+
+    // MARK: Seguir
+
+    func setFollow(_ id: UUID, _ change: (inout Follow?) -> Void) {
+        edit { p in
+            if p.overlay(id) != nil { p.updateOverlay(id) { change(&$0.follow) } } else { p.updateTitle(id) { change(&$0.follow) } }
+        }
+    }
+
+    func startPicking(_ id: UUID) {
+        guard !busy, let from = project.overlay(id)?.at ?? project.titles.first(where: { $0.id == id })?.at else { return }
+        player.pause()
+        let length = project.placed(id)?.length ?? project.titles.first { $0.id == id }?.duration ?? 0
+        // Hay que ver el momento en que aparece.
+        if playhead < from || playhead >= from + length { seek(from) }
+        picking = id
+        message = nil
+    }
+
+    /// Se eligió un punto del video (0...1): encontrar lo que hay ahí y seguirlo en todo el clip.
+    func pick(_ point: CGPoint) {
+        guard let id = picking else { return }
+        picking = nil
+        guard let hit = Render.pick(project, library, at: playhead, point: point), let m = library.media[hit.clip.mediaID] else {
+            message = "Click inside the picture."
+            return
+        }
+        guard !hit.clip.isFrozen else { return message = "Nothing moves in a photo or a freeze frame." }
+        run("Following") { [self] in
+            let path = try await Tracker.run(m, from: hit.clip.start, length: hit.clip.duration, at: hit.time, point: hit.point) { [weak self] value in
+                Task { @MainActor in self?.setProgress(value) }
+            }
+            var follow = Follow(mediaID: hit.clip.mediaID, points: path)
+            follow.anchor = point
+            let seen = Double(path.last!.t - path[0].t) / Double(max(hit.clip.duration, 1))
+            message = seen > 0.85 ? "Done. It now moves with what you picked." : "Followed it for \(Int(seen * 100))% of the clip; after that it stays where it was lost."
+            let resize = project.overlay(id)?.follow?.resize ?? project.titles.first { $0.id == id }?.follow?.resize ?? false
+            follow.resize = resize
+            let done = follow
+            return { p in
+                if p.overlay(id) != nil { p.updateOverlay(id) { $0.follow = done } } else { p.updateTitle(id) { $0.follow = done } }
+            }
+        }
+    }
+
+    // MARK: Efectos de sonido y voz
+
+    func listen(to effect: SoundEffect) {
+        sample = try? AVAudioPlayer(contentsOf: effect.file())
+        sample?.play()
+    }
+
+    func add(_ effect: SoundEffect) {
+        do { addSound(try effect.file(), role: .effect) } catch { message = error.localizedDescription }
+    }
+
+    func chooseSound() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.audio]
+        if panel.runModal() == .OK, let url = panel.url { addSound(url, role: .effect) }
+    }
+
+    /// Coloca un sonido en el cabezal. `lead`: lo que se salta del principio del archivo.
+    func addSound(_ url: URL, role: SoundRole, at: Ticks? = nil, lead: Ticks = 0) {
+        guard !busy else { return }
+        let at = at ?? playhead
+        loading = true
+        message = nil
+        Task {
+            do {
+                let song = try await Song(url: url)
+                // El mismo efecto usado dos veces comparte archivo.
+                let known = project.music.first { $0.file.path == url.path }?.file
+                let file = known ?? song.reference()
+                library.songs[file.id] = song
+                var clip = MusicClip(file: file, at: at, role: role)
+                clip.start = min(max(0, lead), max(0, song.duration - project.frame))
+                clip.duration = song.duration - clip.start
+                let lower = role == .voice && project.music.contains { $0.isSong && $0.duck == nil }
+                loading = false
+                edit { p in
+                    p.music.append(clip)
+                    if lower { for i in p.music.indices where p.music[i].isSong && p.music[i].duck == nil { p.music[i].duck = 0.75 } }
+                }
+                selection = clip.id
+                if role == .voice { message = lower ? "Voice added. Your music now gets quieter while you speak." : "Voice added." }
+            } catch {
+                loading = false
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    final class Recording {
+        let recorder: AVAudioRecorder
+        let at: Ticks
+        var lead: Ticks?            // cuánto llevaba grabando cuando el video arrancó
+        init(_ recorder: AVAudioRecorder, at: Ticks) { self.recorder = recorder; self.at = at }
+    }
+
+    func toggleRecording() { recording == nil ? startRecording() : stopRecording() }
+
+    private func startRecording() {
+        guard !busy, !project.clips.isEmpty else { return }
+        message = nil
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
+            Task { @MainActor in
+                guard let self, !self.busy else { return }
+                guard allowed else {
+                    self.message = "Motian can't use the microphone. Turn it on in System Settings > Privacy & Security > Microphone."
+                    return
+                }
+                self.beginRecording()
+            }
+        }
+    }
+
+    private func beginRecording() {
+        let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeSeparator(.omitted))
+        // Es trabajo de la persona, no algo que se pueda rehacer: nunca se borra solo.
+        let url = Support.folder("Recordings").appendingPathComponent("Voice \(stamp).m4a")
+        do {
+            let recorder = try AVAudioRecorder(url: url, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 128_000])
+            if playhead >= project.duration - project.frame { seek(0) }
+            guard recorder.record() else { throw MotianError.message("The microphone didn't start") }
+            recording = Recording(recorder, at: playhead)
+            // Sin sonido: el micrófono grabaría también el video.
+            player.isMuted = true
+            player.play()
+        } catch { message = error.localizedDescription }
+    }
+
+    /// Se llama con cada avance del reproductor.
+    func watchRecording() {
+        guard let r = recording else { return }
+        let now = player.currentTime().ticks
+        if player.rate != 0, r.lead == nil, now > r.at {
+            r.lead = Ticks(r.recorder.currentTime * Double(ticksPerSecond)) - (now - r.at)
+        } else if player.rate == 0, r.lead != nil { stopRecording() }      // llegó al final del video
+    }
+
+    func stopRecording() {
+        guard let r = recording else { return }
+        player.pause()
+        player.isMuted = false
+        r.recorder.stop()
+        recording = nil
+        seek(r.at)
+        addSound(r.recorder.url, role: .voice, at: r.at, lead: r.lead ?? 0)
+    }
 }

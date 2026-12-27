@@ -75,6 +75,7 @@ public struct TimelineClip: Codable, Equatable, Identifiable, Sendable {
     public var steadiness: Double = 0.6
     public var chroma: ChromaKey?
     public var mask: Mask?
+    public var cutout: Cutout?          // sujeto recortado, sin pantalla verde
     public var backdrop = Backdrop()
     // Sonido
     public var sound = Sound()
@@ -110,6 +111,7 @@ public struct TimelineClip: Codable, Equatable, Identifiable, Sendable {
         steadiness = try c.decodeIfPresent(Double.self, forKey: .steadiness) ?? 0.6
         chroma = try c.decodeIfPresent(ChromaKey.self, forKey: .chroma)
         mask = try c.decodeIfPresent(Mask.self, forKey: .mask)
+        cutout = try c.decodeIfPresent(Cutout.self, forKey: .cutout)
         backdrop = try c.decodeIfPresent(Backdrop.self, forKey: .backdrop) ?? Backdrop()
         sound = try c.decodeIfPresent(Sound.self, forKey: .sound) ?? Sound()
         fadeIn = try c.decodeIfPresent(Ticks.self, forKey: .fadeIn) ?? 0
@@ -120,8 +122,11 @@ public struct TimelineClip: Codable, Equatable, Identifiable, Sendable {
     /// Los cuadros generados solo sirven si cubren todo el tramo usado.
     public var isSmooth: Bool { smooth?.covers(self) ?? false }
     public var isSteady: Bool { steady?.covers(self) ?? false }
+    public var isCut: Bool { cutout?.span.covers(self) ?? false }
     public var isVoiceOnly: Bool { voiceOnly?.covers(self) ?? false }
 }
+
+public enum SoundRole: String, Codable, Sendable { case song, voice, effect }
 
 public struct MusicClip: Codable, Equatable, Identifiable, Sendable {
     public var id = UUID()
@@ -133,11 +138,15 @@ public struct MusicClip: Codable, Equatable, Identifiable, Sendable {
     public var fadeIn: Ticks = 0
     public var fadeOut: Ticks = 2 * ticksPerSecond
     public var duck: Float?        // cuánto baja cuando alguien habla en los videos, 0...1
+    public var role: SoundRole?    // nil: canción
+    public var isSong: Bool { role == nil || role == .song }
 
-    public init(file: MediaRef, at: Ticks) {
+    public init(file: MediaRef, at: Ticks, role: SoundRole? = nil) {
         self.file = file
         self.at = at
+        self.role = role
         duration = file.duration
+        if role != nil, role != .song { (volume, fadeOut) = (1, 0) }
     }
 }
 
@@ -176,6 +185,21 @@ public enum TitleAnimation: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
+/// Cómo se marca la palabra que se está diciendo.
+public enum WordEffect: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none, color, box, fill, single
+    public var id: String { rawValue }
+    public var name: String {
+        switch self {
+        case .none: "None"
+        case .color: "Color"
+        case .box: "Box"
+        case .fill: "Karaoke"
+        case .single: "One Word"
+        }
+    }
+}
+
 public struct Title: Codable, Equatable, Identifiable, Sendable {
     public var id = UUID()
     public var text = "Your text"
@@ -188,6 +212,10 @@ public struct Title: Codable, Equatable, Identifiable, Sendable {
     public var x: Double = 0.5          // centro, 0...1
     public var y: Double = 0.5
     public var isCaption = false        // creado por los subtítulos automáticos
+    public var effect = WordEffect.none
+    public var accent = RGB(1, 0.85, 0.1)
+    public var words: [Ticks]?          // cuándo se dice cada palabra, desde el inicio del texto
+    public var follow: Follow?          // se mueve con algo que aparece en el video
     public init(at: Ticks) { self.at = at }
 
     public init(from decoder: Decoder) throws {
@@ -203,6 +231,10 @@ public struct Title: Codable, Equatable, Identifiable, Sendable {
         x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 0.5
         y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 0.5
         isCaption = try c.decodeIfPresent(Bool.self, forKey: .isCaption) ?? false
+        effect = try c.decodeIfPresent(WordEffect.self, forKey: .effect) ?? .none
+        accent = try c.decodeIfPresent(RGB.self, forKey: .accent) ?? RGB(1, 0.85, 0.1)
+        words = try c.decodeIfPresent([Ticks].self, forKey: .words)
+        follow = try c.decodeIfPresent(Follow.self, forKey: .follow)
     }
 }
 
@@ -231,12 +263,13 @@ public struct Placed: Sendable {
 
 /// Lista de instrucciones de edición. Los clips van uno tras otro, sin huecos.
 public struct Project: Codable, Equatable, Sendable {
-    public static let currentVersion = 4
+    public static let currentVersion = 5
     public private(set) var version = Project.currentVersion
     public private(set) var fps = 30
     public var canvas = Aspect.auto
     public var media: [MediaRef] = []
     public private(set) var clips: [TimelineClip] = []
+    public private(set) var overlays: [Overlay] = []       // de abajo hacia arriba
     public var music: [MusicClip] = []
     public var titles: [Title] = []
 
@@ -248,10 +281,11 @@ public struct Project: Codable, Equatable, Sendable {
         canvas = try c.decodeIfPresent(Aspect.self, forKey: .canvas) ?? .auto
         media = try c.decode([MediaRef].self, forKey: .media)
         clips = try c.decode([TimelineClip].self, forKey: .clips)
+        overlays = try c.decodeIfPresent([Overlay].self, forKey: .overlays) ?? []
         music = try c.decodeIfPresent([MusicClip].self, forKey: .music) ?? []
         titles = try c.decodeIfPresent([Title].self, forKey: .titles) ?? []
         let ids = Set(media.map(\.id))
-        guard fps > 0, fps <= 240, clips.allSatisfy({
+        guard fps > 0, fps <= 240, overlays.allSatisfy({ $0.at >= 0 }), allClips.allSatisfy({
             ids.contains($0.mediaID) && $0.duration > 0 && $0.start >= 0 && $0.speed >= 0.1 && $0.speed <= 10
                 && ($0.hold ?? 1) > 0 && ($0.ramp ?? []).allSatisfy { $0.v > 0 }
         }), music.allSatisfy({ $0.duration > 0 && $0.start >= 0 && $0.at >= 0 }),
@@ -300,11 +334,21 @@ public struct Project: Codable, Equatable, Sendable {
     @discardableResult
     public mutating func insert(mediaID: UUID, at index: Int? = nil, sourceFPS: Float) -> UUID? {
         if clips.isEmpty { setRate(sourceFPS) }
-        let length = available(mediaID)
-        guard length > 0 else { return nil }
-        let clip = TimelineClip(mediaID: mediaID, start: 0, duration: length)
+        guard let clip = newClip(mediaID) else { return nil }
         clips.insert(clip, at: min(max(index ?? clips.count, 0), clips.count))
         return clip.id
+    }
+
+    /// Un clip con todo el video; una foto dura cuatro segundos.
+    func newClip(_ mediaID: UUID) -> TimelineClip? {
+        guard let ref = media.first(where: { $0.id == mediaID }) else { return nil }
+        if ref.isPhoto {
+            var clip = TimelineClip(mediaID: mediaID, start: 0, duration: 1000)
+            clip.hold = snap(4 * ticksPerSecond)
+            return clip
+        }
+        let length = available(mediaID)
+        return length > 0 ? TimelineClip(mediaID: mediaID, start: 0, duration: length) : nil
     }
 
     mutating func setRate(_ rate: Float) {
@@ -312,6 +356,11 @@ public struct Project: Codable, Equatable, Sendable {
         fps = supported.min { abs(Float($0) - rate) < abs(Float($1) - rate) }!
     }
     mutating func replaceClips(_ new: [TimelineClip]) { clips = new }
+    mutating func replaceOverlays(_ new: [Overlay]) { overlays = new }
+    mutating func addOverlay(_ o: Overlay) { overlays.append(o) }
+    public mutating func updateOverlay(_ id: UUID, _ change: (inout Overlay) -> Void) {
+        if let i = overlays.firstIndex(where: { $0.id == id }) { change(&overlays[i]) }
+    }
     mutating func insertClip(_ clip: TimelineClip, at i: Int) { clips.insert(clip, at: i) }
     mutating func replaceClip(at i: Int, with parts: [TimelineClip]) { clips.replaceSubrange(i...i, with: parts) }
 
@@ -320,17 +369,35 @@ public struct Project: Codable, Equatable, Sendable {
     public mutating func split(at t: Ticks) -> UUID? {
         let t = snap(t)
         let hits = layout().filter { t >= $0.start && t < $0.end }
-        guard hits.count == 1, let hit = hits.first, t > hit.start + hit.overlap, let i = index(hit.clip.id)
-        else { return nil }
+        guard hits.count == 1, let hit = hits.first, t > hit.start + hit.overlap, let i = index(hit.clip.id),
+              let (left, right) = Self.halves(hit, at: t) else { return nil }
+        clips.replaceSubrange(i...i, with: [left, right])
+        return right.id
+    }
+
+    /// Corta una capa.
+    @discardableResult
+    public mutating func splitOverlay(_ id: UUID, at t: Ticks) -> UUID? {
+        let t = snap(t)
+        guard let i = overlays.firstIndex(where: { $0.id == id }), let hit = placed(id), t > hit.start, t < hit.end,
+              let (left, right) = Self.halves(hit, at: t) else { return nil }
+        overlays[i].clip = left
+        var new = overlays[i]
+        (new.at, new.clip) = (t, right)
+        overlays.insert(new, at: i + 1)
+        return right.id
+    }
+
+    private static func halves(_ hit: Placed, at t: Ticks) -> (TimelineClip, TimelineClip)? {
+        var first = hit.clip
         if let hold = hit.clip.hold {
             var right = hit.clip
             right.id = UUID()
             right.hold = hold - (t - hit.start)
             right.holdOffset += t - hit.start
             right.transition = nil
-            clips[i].hold = t - hit.start
-            clips.insert(right, at: i + 1)
-            return right.id
+            first.hold = t - hit.start
+            return (first, right)
         }
         let left = hit.clip.ramp == nil ? Ticks((Double(t - hit.start) * hit.clip.speed).rounded()) : hit.map.source(at: t - hit.start)
         guard left > 0, left < hit.clip.duration else { return nil }
@@ -339,20 +406,28 @@ public struct Project: Codable, Equatable, Sendable {
         right.start += left
         right.duration -= left
         right.transition = nil
-        clips[i].duration = left
-        clips.insert(right, at: i + 1)
-        return right.id
+        first.duration = left
+        return (first, right)
     }
 
     /// Mueve los bordes (en tiempo de la línea); nunca sale del original ni baja de un cuadro.
     public mutating func trim(_ id: UUID, startBy: Ticks = 0, endBy: Ticks = 0) {
-        guard let i = index(id) else { return }
-        let clip = clips[i], end = clip.start + clip.duration
+        if let i = index(id) { return clips[i] = trimmed(clips[i], startBy, endBy) }
+        guard let i = overlays.firstIndex(where: { $0.id == id }) else { return }
+        let before = overlays[i].at + length(overlays[i].clip)
+        overlays[i].clip = trimmed(overlays[i].clip, max(startBy, -overlays[i].at), endBy)
+        // Al recortar por delante, el final se queda en su sitio.
+        if startBy != 0 { overlays[i].at = max(0, before - length(overlays[i].clip)) }
+    }
+
+    private func trimmed(_ clip: TimelineClip, _ startBy: Ticks, _ endBy: Ticks) -> TimelineClip {
+        var result = clip
+        let end = clip.start + clip.duration
         if let hold = clip.hold {
             let cut = min(snapDelta(startBy), hold - frame)
-            clips[i].hold = max(frame, hold - cut + snapDelta(endBy))
-            clips[i].holdOffset += cut
-            return
+            result.hold = max(frame, hold - cut + snapDelta(endBy))
+            result.holdOffset += cut
+            return result
         }
         let map = clip.timeMap(frame: frame)
         func scaled(_ d: Ticks, _ speed: Double) -> Ticks { Ticks((Double(snapDelta(d)) * speed).rounded()) }
@@ -363,8 +438,9 @@ public struct Project: Codable, Equatable, Sendable {
         let minimum = min(max(Ticks((Double(frame) * max(clip.speed(at: clip.start), clip.speed(at: end))).rounded(.up)), 1), clip.duration)
         let newStart = min(max(clip.start + first, 0), end - minimum)
         let newEnd = min(max(end + last, newStart + minimum), max(available(clip.mediaID), end))
-        clips[i].start = newStart
-        clips[i].duration = newEnd - newStart
+        result.start = newStart
+        result.duration = newEnd - newStart
+        return result
     }
 
     public mutating func move(_ id: UUID, to index: Int) {
@@ -376,6 +452,7 @@ public struct Project: Codable, Equatable, Sendable {
     /// Borra un clip, un texto o una canción.
     public mutating func delete(_ id: UUID) {
         clips.removeAll { $0.id == id }
+        overlays.removeAll { $0.id == id }
         titles.removeAll { $0.id == id }
         music.removeAll { $0.id == id }
     }
@@ -387,6 +464,14 @@ public struct Project: Codable, Equatable, Sendable {
             copy.id = UUID()
             copy.transition = nil
             clips.insert(copy, at: i + 1)
+            return copy.id
+        }
+        if let o = overlays.first(where: { $0.id == id }) {
+            var copy = o
+            copy.clip.id = UUID()
+            // Al lado, no debajo: si no, no se vería que hay dos.
+            copy.at = min(o.at + length(o.clip), max(0, duration - frame))
+            overlays.append(copy)
             return copy.id
         }
         if var copy = titles.first(where: { $0.id == id }) {
@@ -407,19 +492,26 @@ public struct Project: Codable, Equatable, Sendable {
     public mutating func removeMedia(_ id: UUID) {
         let gone = Set(media.filter { $0.id == id || $0.origin?.mediaID == id }.map(\.id))    // con sus copias en reversa
         clips.removeAll { gone.contains($0.mediaID) }
+        overlays.removeAll { gone.contains($0.clip.mediaID) }
         for i in clips.indices where clips[i].backdrop.mediaID.map(gone.contains) == true { clips[i].backdrop = Backdrop() }
         media.removeAll { gone.contains($0.id) }
     }
 
     /// Cambia aspecto, velocidad, volumen o transición; los cortes van por `trim` y `split`.
     public mutating func update(_ id: UUID, _ change: (inout TimelineClip) -> Void) {
-        guard let i = index(id) else { return }
-        var clip = clips[i]
+        guard let old = allClips.first(where: { $0.id == id }) else { return }
+        var clip = old
         change(&clip)
         clip.speed = min(max(clip.speed, 0.1), 10)
         clip.hold = clip.hold.map { max(frame, snap($0)) }
-        (clip.id, clip.mediaID, clip.start, clip.duration) = (clips[i].id, clips[i].mediaID, clips[i].start, clips[i].duration)
-        clips[i] = clip
+        (clip.id, clip.mediaID, clip.start, clip.duration) = (old.id, old.mediaID, old.start, old.duration)
+        put(clip)
+    }
+
+    /// Reemplaza el clip o la capa con el mismo id.
+    mutating func put(_ clip: TimelineClip) {
+        if let i = index(clip.id) { clips[i] = clip }
+        else if let i = overlays.firstIndex(where: { $0.id == clip.id }) { overlays[i].clip = clip }
     }
 
     public mutating func applyLookToAll(_ look: Look) {
@@ -454,19 +546,22 @@ public struct Project: Codable, Equatable, Sendable {
     public func sameCuts(as other: Project) -> Bool {
         func bones(_ p: Project) -> Project {
             var p = p
-            for i in p.clips.indices {
-                let echoes = p.clips[i].look.hasEcho        // usa pistas propias
-                p.clips[i].look = Look()
-                if echoes { p.clips[i].look.toggle("echo") }
-                (p.clips[i].place, p.clips[i].keys) = (Place(), [])
-                (p.clips[i].steady, p.clips[i].steadiness, p.clips[i].chroma, p.clips[i].mask) = (nil, 0, nil, nil)
-                if p.clips[i].backdrop.kind != .video { p.clips[i].backdrop = Backdrop() }
-                (p.clips[i].sound, p.clips[i].fadeIn, p.clips[i].fadeOut) = (Sound(), 0, 0)
-                p.clips[i].fill = false
-                p.clips[i].focus = nil
-                p.clips[i].volume = 1
-                p.clips[i].transition?.kind = .dissolve
+            func strip(_ c: inout TimelineClip) {
+                let echoes = c.look.hasEcho        // usa pistas propias
+                c.look = Look()
+                if echoes { c.look.toggle("echo") }
+                (c.place, c.keys) = (Place(), [])
+                (c.steady, c.steadiness, c.chroma, c.mask) = (nil, 0, nil, nil)
+                if c.backdrop.kind != .video { c.backdrop = Backdrop() }
+                (c.sound, c.fadeIn, c.fadeOut) = (Sound(), 0, 0)
+                c.cutout = c.cutout.map { Cutout(span: $0.span) }        // la silueta va en su propia pista
+                c.fill = false
+                c.focus = nil
+                c.volume = 1
+                c.transition?.kind = .dissolve
             }
+            for i in p.clips.indices { strip(&p.clips[i]) }
+            for i in p.overlays.indices { strip(&p.overlays[i].clip); p.overlays[i].follow = nil }
             for i in p.music.indices { p.music[i].volume = 1; p.music[i].fadeIn = 0; p.music[i].fadeOut = 0; p.music[i].duck = nil }
             p.titles = []
             p.canvas = .auto
